@@ -68,26 +68,59 @@ const toPlace = (r) => ({
 });
 
 // ── Search places (biased towards `near`, limited to Pakistan) ───────────────
-exports.search = async (query, near = geo.defaultCenter) => {
-  const q = String(query || "").trim();
-  if (q.length < 3) throw new GeoError("Type at least 3 characters to search.", 400);
-  const box = 0.6; // ≈ 60 km around `near` — preferred, not a hard limit
+// One Nominatim query. bounded → only results inside the ~60 km box around `near`.
+const searchOnce = (q, near, bounded) => {
+  const box = 0.6;
   const params = new URLSearchParams({
     q, format: "jsonv2", addressdetails: "1", limit: "8",
     countrycodes: geo.countryCodes,
     viewbox: [near.lng - box, near.lat + box, near.lng + box, near.lat - box].join(","),
+    bounded: bounded ? "1" : "0",
   });
-  const key = `s:${q.toLowerCase()}:${round(near.lat, 1)}:${round(near.lng, 1)}`;
+  const key = `s:${bounded ? 1 : 0}:${q.toLowerCase()}:${round(near.lat, 1)}:${round(near.lng, 1)}`;
   return cached(key, () => throttled(async () => {
     const results = await getJson(`${geo.geocoderUrl}/search?${params}`);
     const places = [];
     for (const p of results.map(toPlace)) {
       // Same name within 500 m (e.g. a market's building + its car park) → keep one
-      const dup = places.some(q => q.name === p.name && haversine(q.lat, q.lng, p.lat, p.lng) < 0.5);
+      const dup = places.some(o => o.name === p.name && haversine(o.lat, o.lng, p.lat, p.lng) < 0.5);
       if (!dup) places.push({ ...p, distanceKm: Math.round(haversine(near.lat, near.lng, p.lat, p.lng) * 10) / 10 });
     }
-    return places;
+    return places.sort((a, b) => a.distanceKm - b.distanceKm);
   }));
+};
+
+// House / plot numbers ("82-G", "House 12", "Plot # 5") are not in OpenStreetMap for
+// most Pakistani streets, so a full address often finds nothing. Removing them
+// still finds the block / area, which the passenger can then fine-tune on the map.
+const withoutHouseNumber = (q) => q
+  .replace(/\b(house|h\.?\s?no|plot|flat|shop|office|street|st)\s*(no\.?|#)?\s*\d+\s*[a-z]?\b/gi, " ")
+  .replace(/^\s*#?\d+\s*[-\/]?\s*[a-z]?\b[\s,]*/i, " ")
+  .replace(/\s{2,}/g, " ").replace(/^[\s,]+|[\s,]+$/g, "");
+
+// Tries, in order, until something is found:
+//   1. the text as typed, near the passenger (same city)
+//   2. with the city name added ("Liberty" → "Liberty, Lahore")
+//   3. without the house number (area match, marked approximate)
+//   4. the text as typed anywhere in Pakistan
+exports.search = async (query, near = geo.defaultCenter) => {
+  const q = String(query || "").trim().replace(/\s+/g, " ");
+  if (q.length < 3) throw new GeoError("Type at least 3 characters to search.", 400);
+  const city = geo.cityName;
+  const hasCity = new RegExp(`\\b${city}\\b`, "i").test(q);
+  const stripped = withoutHouseNumber(q);
+  const attempts = [
+    { q, bounded: true },
+    !hasCity && { q: `${q}, ${city}`, bounded: true },
+    stripped.length >= 3 && stripped.toLowerCase() !== q.toLowerCase() && { q: stripped, bounded: true, approximate: true },
+    { q, bounded: false },
+  ].filter(Boolean);
+
+  for (const a of attempts) {
+    const places = await searchOnce(a.q, near, a.bounded);
+    if (places.length) return a.approximate ? places.map(p => ({ ...p, approximate: true })) : places;
+  }
+  return [];
 };
 
 // ── Address for a coordinate ─────────────────────────────────────────────────

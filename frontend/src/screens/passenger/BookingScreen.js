@@ -328,6 +328,7 @@ export default function BookingScreen({ navigation }) {
                 <View style={{ flex: 1 }}>
                   <Text style={styles.resultName} numberOfLines={1}>{p.name}</Text>
                   <Text style={styles.resultAddr} numberOfLines={2}>{p.address}</Text>
+                  {p.approximate && <Text style={styles.approxText}>Area match — the exact house isn't on the map. Check the pin after choosing.</Text>}
                 </View>
                 {p.distanceKm != null && <Text style={styles.resultDist}>{p.distanceKm} km</Text>}
               </TouchableOpacity>
@@ -536,6 +537,7 @@ const styles = StyleSheet.create({
   resultRow:        { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 10, borderTopWidth: 1, borderTopColor: C.border, marginTop: 8 },
   resultName:       { fontSize: 13, fontWeight: '700', color: C.text },
   resultAddr:       { fontSize: 11, color: C.muted, marginTop: 1 },
+  approxText:       { fontSize: 11, color: '#B26A00', marginTop: 3 },
   resultDist:       { fontSize: 11, color: C.muted, fontWeight: '600' },
   attribution:      { fontSize: 9, color: C.muted, marginTop: 8, textAlign: 'center' },
 

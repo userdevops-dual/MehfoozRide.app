@@ -81,6 +81,7 @@ module.exports = {
     countryCodes: 'pk',
     // Lahore — search results near here are preferred (not required)
     defaultCenter: { lat: 31.5204, lng: 74.3587 },
+    cityName: process.env.SERVICE_CITY || 'Lahore',   // added to searches that don't name a city
     maxAlternatives: 3,
     cacheMinutes: 30,
   },
