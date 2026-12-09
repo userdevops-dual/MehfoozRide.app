@@ -8,6 +8,7 @@
 //   • results cached, so repeated searches don't hit the server again
 const config = require("../config/appConfig");
 const { haversine } = require("../utils/routeDeviation");
+const placesIndex = require("./placesIndex");
 
 const geo = config.geo;
 
@@ -124,14 +125,14 @@ const withoutHouseNumber = (q) => q
   .replace(/^\s*#?\d+\s*[-\/]?\s*[a-z]?\b[\s,]*/i, " ")
   .replace(/\s{2,}/g, " ").replace(/^[\s,]+|[\s,]+$/g, "");
 
-// Tries, in order, until something is found:
+// Results further than this from the passenger are not useful for a city ride
+const MAX_RESULT_KM = 80;
+
+// Nominatim, trying in order until something is found:
 //   1. the text as typed, near the passenger (same city)
 //   2. with the city name added ("Liberty" → "Liberty, Lahore")
 //   3. without the house number (area match, marked approximate)
-//   4. the text as typed anywhere in Pakistan
-exports.search = async (query, near = geo.defaultCenter) => {
-  const q = String(query || "").trim().replace(/\s+/g, " ");
-  if (q.length < 3) throw new GeoError("Type at least 3 characters to search.", 400);
+const nominatimSearch = async (q, near) => {
   const city = geo.cityName;
   const hasCity = new RegExp(`\\b${city}\\b`, "i").test(q);
   const stripped = withoutHouseNumber(q);
@@ -139,14 +140,47 @@ exports.search = async (query, near = geo.defaultCenter) => {
     { q, bounded: true },
     !hasCity && { q: `${q}, ${city}`, bounded: true },
     stripped.length >= 3 && stripped.toLowerCase() !== q.toLowerCase() && { q: stripped, bounded: true, approximate: true },
-    { q, bounded: false },
   ].filter(Boolean);
-
   for (const a of attempts) {
-    const places = await searchOnce(a.q, near, a.bounded);
+    const places = (await searchOnce(a.q, near, a.bounded)).filter(p => p.distanceKm <= MAX_RESULT_KM);
     if (places.length) return a.approximate ? places.map(p => ({ ...p, approximate: true })) : places;
   }
   return [];
+};
+
+// Place search = Nominatim (exact names, full OSM database) + the local Lahore index
+// (spelling mistakes, short names). Exact Nominatim hits come first; strong local
+// matches are added below them; if Nominatim finds nothing, the local index answers.
+exports.search = async (query, near = geo.defaultCenter) => {
+  const q = String(query || "").trim().replace(/\s+/g, " ");
+  if (q.length < 3) throw new GeoError("Type at least 3 characters to search.", 400);
+
+  const local = placesIndex.search(q, near, { limit: 8, minScore: 0.8 });
+  let online = [];
+  try { online = await nominatimSearch(q, near); }
+  catch (e) { if (!local.length) throw e; }              // offline geocoder → local index still answers
+
+  const strongLocal = local.filter(l => l.score >= (online.length ? 0.9 : 0.8));
+  const merged = [...online];
+  for (const l of strongLocal) {
+    const dup = merged.some(o => haversine(o.lat, o.lng, l.lat, l.lng) < 0.4 ||
+      placesIndex.normalize(o.name).startsWith(placesIndex.normalize(l.name.split(",")[0])) && haversine(o.lat, o.lng, l.lat, l.lng) < 2);
+    if (!dup) merged.push({ id: l.id, name: l.name, address: l.address, lat: l.lat, lng: l.lng, distanceKm: l.distanceKm });
+  }
+  // When the typed text was misspelt, Nominatim's (approximate) area match should
+  // not hide the place she meant: put a near-exact local match first.
+  if (online[0]?.approximate && strongLocal[0]?.score >= 0.9) {
+    const i = merged.findIndex(m => m.id === strongLocal[0].id);
+    if (i > 0) merged.unshift(...merged.splice(i, 1));
+  }
+  // Best name match first (so "emporium" shows Emporium Mall before a shop inside it),
+  // then the nearest. Scores are grouped in steps of 0.05 so small differences
+  // don't push a much closer place down.
+  const rel = (p) => Math.round(placesIndex.relevance(q, p.name.split(",")[0]) * 20) / 20;
+  return merged
+    .map((p, i) => ({ p, i, r: rel(p) }))
+    .sort((a, b) => b.r - a.r || a.p.distanceKm - b.p.distanceKm || a.i - b.i)
+    .slice(0, 8).map(x => x.p);
 };
 
 // ── Address for a coordinate ─────────────────────────────────────────────────
