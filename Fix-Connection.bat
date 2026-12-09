@@ -4,6 +4,13 @@ set ADB=%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe
 echo.
 echo  Mehfooz Ride - phone/emulator ko laptop se dobara jod rahe hain...
 echo.
+if not exist "%ADB%" (
+  echo  [!!] Android SDK nahi mila: %ADB%
+  echo       Is laptop par Android Studio install karein.
+  echo.
+  pause
+  exit /b 1
+)
 "%ADB%" start-server >nul 2>&1
 set FOUND=0
 for /f "skip=1 tokens=1,2" %%a in ('"%ADB%" devices') do (
