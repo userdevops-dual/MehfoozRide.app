@@ -59,13 +59,39 @@ const shortName = (r) => {
   return [first, area && area !== first ? area : null].filter(Boolean).join(", ");
 };
 
+// City for display: OSM puts parts of Lahore in "Lahore Cantt" (an administrative
+// area), which confused passengers in Gulberg — show the city name instead.
+const cityOf = (a) => (a.city || a.town || a.county || "").replace(/\s*cant(t|onment)?\.?\s*$/i, "").replace(/^district\s+/i, "").trim();
+
+// Readable address: "house road, neighbourhood, suburb, city" without the long tail
+// (tehsil, division, province, postcode, country) of the raw OSM display name.
+const shortAddress = (r) => {
+  const a = r.address || {};
+  const road = [a.house_number, a.road].filter(Boolean).join(" ");
+  const parts = [r.name, road, a.neighbourhood, a.suburb, cityOf(a)].filter(Boolean);
+  const unique = parts.filter((p, i) => parts.findIndex(q => q.toLowerCase() === p.toLowerCase()) === i);
+  return unique.length >= 2 ? unique.join(", ") : r.display_name;
+};
+
 const toPlace = (r) => ({
   id:      String(r.place_id),
   name:    shortName(r) || r.display_name,
-  address: r.display_name,
+  address: shortAddress(r),
   lat:     round(Number(r.lat)),
   lng:     round(Number(r.lon)),
 });
+
+// Label for the passenger's own position: the street if it has a name, otherwise the
+// area first ("Gulberg (Walton Field)") — the area is what people recognise.
+const positionName = (r) => {
+  const a = r.address || {};
+  const area = a.suburb || a.city_district || a.neighbourhood || cityOf(a);
+  const road = [a.house_number, a.road].filter(Boolean).join(" ");
+  if (r.name && r.category !== "highway") return [r.name, area].filter(Boolean).join(", ");
+  if (road) return [road, area].filter(Boolean).join(", ");
+  const sub = a.neighbourhood && a.neighbourhood !== area ? ` (${a.neighbourhood})` : "";
+  return area ? `${area}${sub}` : shortName(r);
+};
 
 // ── Search places (biased towards `near`, limited to Pakistan) ───────────────
 // One Nominatim query. bounded → only results inside the ~60 km box around `near`.
@@ -129,7 +155,7 @@ exports.reverse = async (lat, lng) => {
   return cached(`r:${round(lat, 4)}:${round(lng, 4)}`, () => throttled(async () => {
     const r = await getJson(`${geo.geocoderUrl}/reverse?${params}`);
     if (r.error) return { name: "Pinned location", address: `${round(lat)}, ${round(lng)}`, lat, lng };
-    return { ...toPlace(r), lat: round(lat), lng: round(lng) };
+    return { ...toPlace(r), name: positionName(r), lat: round(lat), lng: round(lng) };
   }));
 };
 
