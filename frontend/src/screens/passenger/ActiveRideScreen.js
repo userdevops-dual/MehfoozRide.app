@@ -31,9 +31,11 @@ const STATUS_TEXT = {
 };
 
 const DEVIATION_OPTIONS = [
+  { id: 'follow_route', label: '🛣️ Follow My Route',   hint: 'Your driver is told to go back to the route you chose.',               bg: '#C84B7A' },
   { id: 'trust',  label: '👍 I Trust This Route',      hint: 'The change is fine. You will still be alerted if it happens again.', bg: '#27AE60' },
   { id: 'review', label: '🔍 Wait / Review Route',     hint: 'Show me the planned route and where the car is.',                     bg: '#2D7FF9' },
   { id: 'report', label: '🚩 Report Suspicious Route', hint: 'Sent to the safety team with the car\'s location.',                  bg: '#E67E22' },
+  { id: 'safe_drop', label: '🛡️ Drop Me at a Safe Point', hint: 'Choose a nearby police station, hospital or public place.',          bg: '#8E44AD' },
   { id: 'sos',    label: '🆘 SOS',                     hint: 'Emergency help now.',                                                 bg: '#E74C3C' },
 ];
 
@@ -63,6 +65,7 @@ export default function ActiveRideScreen({ navigation, route }) {
   const [plannedLine,       setPlannedLine]        = useState(
     (ride?.preferredRoute?.coordinates || []).map(([lng, lat]) => [lat, lng]));
   const [rideStatus,        setRideStatus]         = useState(ride?.status || 'accepted');
+  const [routeLabel,        setRouteLabel]         = useState(null);   // "Route 2 of 3 via …"
   const [driverInfo,        setDriverInfo]         = useState(driver || null);   // refreshed from the server
   const [dropoff,           setDropoff]            = useState(ride?.dropoffLocation || null);
   const [deviationAlert,    setDeviationAlert]     = useState(null);   // { message, offRouteM, again }
@@ -120,6 +123,7 @@ export default function ActiveRideScreen({ navigation, route }) {
       const status = r.status;
       if (r.driver) setDriverInfo(d => ({ ...(d || {}), ...r.driver, verification: r.driverVerification || d?.verification }));
       if (r.dropoffLocation) setDropoff(r.dropoffLocation);
+      if (r.routeLabel) setRouteLabel(r.routeLabel);
       if (r.plannedRoute?.length > 1) setPlannedLine(r.plannedRoute.map(([lng, lat]) => [lat, lng]));
       if (r.lastProgress?.remainingKm != null && status === 'in_progress') setProgress(p => p || r.lastProgress);
       setOffRoute(r.routeDeviationActive ? { offRouteM: r.lastProgress?.offRouteM } : null);
@@ -335,6 +339,11 @@ export default function ActiveRideScreen({ navigation, route }) {
       navigation.navigate('SOSScreen', { rideId: ride?._id });
       return;
     }
+    if (choice === 'safe_drop') {
+      rideAPI.respondToDeviation(ride._id, 'safe_drop').catch(() => {});
+      navigation.navigate('SafePoints', { rideId: ride?._id, safeDropOff: true });
+      return;
+    }
     if (choice === 'review') {
       setReviewing(r => !r || true);
       setReviewKey(k => k + 1);
@@ -343,6 +352,9 @@ export default function ActiveRideScreen({ navigation, route }) {
       const res = await rideAPI.respondToDeviation(ride._id, choice);
       if (choice === 'report') {
         Alert.alert('🚩 Reported', 'The safety team has your report and the car\'s location. Route monitoring stays on. Use SOS if you feel unsafe.');
+      } else if (choice === 'follow_route') {
+        setGuardianBanner('Your driver has been asked to follow your chosen route. Monitoring stays on.');
+        setTimeout(() => setGuardianBanner(null), 5000);
       } else if (choice === 'trust') {
         setGuardianBanner('Noted. You will still be alerted if the route changes again.');
         setTimeout(() => setGuardianBanner(null), 4000);
@@ -548,6 +560,7 @@ export default function ActiveRideScreen({ navigation, route }) {
           📍 {ride?.pickupLocation?.address || 'Pickup'} → 🏁 {ride?.dropoffLocation?.address || 'Dropoff'}
           {ride?.isPooled ? ' · 👯‍♀️ POOL' : ''}
         </Text>
+        {!!routeLabel && <Text style={[styles.routeText, { color: C.rose, fontWeight: '800', marginTop: 2 }]}>🛣️ Your route: {routeLabel} (pink line)</Text>}
       </View>
 
       {/* Passenger-requested safe drop-off status */}

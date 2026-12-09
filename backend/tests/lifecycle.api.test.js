@@ -76,9 +76,15 @@ const DRIVER_START = [74.3520, 31.5230];
 
   console.log("\nRequest with mood preference");
   const pax = await connect(sana);
+  const est = await api(sana, "POST", "/rides/estimate", { pickupCoordinates: PICKUP, dropoffCoordinates: LIBERTY, rideType: "economy" });
+  const nRoutes = est.body.routes?.length || 0;
+  check("passenger is offered the road routes to choose from", nRoutes >= 1, JSON.stringify(est.body).slice(0, 150));
+  const pick = nRoutes > 1 ? 1 : 0;                     // choose Route 2 when there is one
+  console.log(`    (${nRoutes} route(s) found — choosing Route ${pick + 1})`);
   const booked = await api(sana, "POST", "/rides", {
     pickupAddress: "Gulberg (Walton Field), Lahore", dropoffAddress: "Liberty Market, Gulberg, Lahore",
     rideType: "economy", moodPreference: "talkative", pickupCoordinates: PICKUP, dropoffCoordinates: LIBERTY,
+    routeIndex: est.body.routes?.[pick]?.index ?? pick,
   });
   const id = booked.body.ride?._id;
   check("passenger books a ride", booked.status === 201 && id, JSON.stringify(booked.body).slice(0, 200));
@@ -86,11 +92,15 @@ const DRIVER_START = [74.3520, 31.5230];
   check("driver receives the request in real time", !!offer);
   const offerMood = offer?.moodPreference || offer?.stops?.[0]?.moodPreference;
   check("request carries the passenger's mood (talkative)", offerMood === "talkative", offerMood);
+  const offRoute = offer?.chosenRoute || offer?.stops?.[0]?.chosenRoute;
+  check(`driver sees the passenger's chosen route (Route ${pick + 1})`, offRoute?.number === pick + 1 && offRoute.optionsCount === nRoutes && offRoute.coordinates?.length > 1, JSON.stringify(offRoute && { ...offRoute, coordinates: offRoute.coordinates?.length }));
+  check("route label for the driver", new RegExp(`^Route ${pick + 1}`).test(offRoute?.label || ""), offRoute?.label);
 
   console.log("\nAccept → passenger notified with driver details + ETA");
   const acc = await api(mariam, "PUT", `/rides/${id}/accept`);
   check("driver accepts", acc.status === 200, JSON.stringify(acc.body).slice(0, 200));
   check("accepted ride shows the mood to the driver", acc.body.stops?.[0]?.moodPreference === "talkative");
+  check("accepted ride shows the chosen route to the driver", acc.body.stops?.[0]?.chosenRoute?.number === pick + 1);
   const found = await waitFor(pax, "ride:driver-found", p => String(p.rideId) === String(id));
   check("passenger gets driver-found immediately", !!found);
   check("…with name, vehicle and plate", !!(found?.driver?.name && found.driver.licensePlate !== undefined && "vehicle" in found.driver));
@@ -134,12 +144,18 @@ const DRIVER_START = [74.3520, 31.5230];
   check("passenger gets live position with remaining km + ETA", live?.progress?.remainingKm >= 0 && live.progress.etaMin >= 1, JSON.stringify(live?.progress));
   const navTrip = await api(mariam, "GET", `/rides/${id}/navigation?lat=${route[1][1]}&lng=${route[1][0]}`);
   check("driver navigation now targets the destination", navTrip.body.target === "dropoff" && navTrip.body.steps?.length > 0);
+  check("driver navigation follows the passenger's chosen route", navTrip.body.followsChosenRoute === true && /^Route/.test(navTrip.body.routeLabel), JSON.stringify({ f: navTrip.body.followsChosenRoute, l: navTrip.body.routeLabel }));
+  // every point of the directions stays close to her chosen route
+  const { locate } = require("../services/routeMonitor");
+  const off = Math.max(...navTrip.body.coordinates.map(([la, ln]) => locate([ln, la], route).offM));
+  check("…the directions stay on her route (max " + Math.round(off) + " m from it)", off < 150);
 
   console.log("\nRoute deviation");
   const far = [route[2][0] + 0.012, route[2][1] + 0.010];   // ~1.5 km off the route
   for (let i = 0; i < 5; i++) { drv.emit("driver:location", { coordinates: [far[0] + i * 0.0003, far[1]], rideIds: [id], accuracy: 8 }); await sleep(300); }
   const dev = await waitFor(pax, "ride:route-deviation", p => String(p.rideId) === String(id) && p.status === "deviated");
   check("passenger alerted: route deviation detected", !!dev, "");
+  check("…naming her chosen route", /not following your chosen Route/.test(dev?.message || ""), dev?.message);
   check("…with how far off the route", dev?.offRouteM > 300, dev?.offRouteM);
   const noisy = await waitFor(pax, "ride:route-deviation", p => String(p.rideId) === String(id) && p.status === "deviated" && p.again, 600);
   check("no repeat alert while the distance stays similar", !noisy);
@@ -148,6 +164,12 @@ const DRIVER_START = [74.3520, 31.5230];
 
   const trust = await api(sana, "POST", `/rides/${id}/route-deviation/response`, { response: "trust" });
   check("passenger answers 'I trust this route' → saved, monitoring on", trust.status === 200 && trust.body.monitoring === true);
+  const follow = await api(sana, "POST", `/rides/${id}/route-deviation/response`, { response: "follow_route" });
+  check("passenger answers 'Follow my route'", follow.status === 200);
+  const fr = await waitFor(drv, "ride:follow-route-request", p => String(p.rideId) === String(id));
+  check("driver is told to follow her route, with the route to draw", /follow her chosen route/.test(fr?.message || "") && fr.chosenRoute?.coordinates?.length > 1);
+  const navBack = await api(mariam, "GET", `/rides/${id}/navigation?lat=${far[1]}&lng=${far[0]}`);
+  check("off-route driver's directions lead back onto the chosen route", navBack.body.followsChosenRoute === true && navBack.body.steps?.length > 0);
   const report = await api(sana, "POST", `/rides/${id}/route-deviation/response`, { response: "report" });
   check("passenger reports the route as suspicious → complaint created", report.status === 200 && report.body.complaintId);
   const badAnswer = await api(sana, "POST", `/rides/${id}/route-deviation/response`, { response: "ignore-forever" });
@@ -155,7 +177,7 @@ const DRIVER_START = [74.3520, 31.5230];
   const driverAnswer = await api(mariam, "POST", `/rides/${id}/route-deviation/response`, { response: "trust" });
   check("driver cannot answer for the passenger", driverAnswer.status === 404);
   r = await Rides.findOne({ _id: new mongoose.Types.ObjectId(id) });
-  check("answers stored on the episode", r.routeDeviations[0].responses?.map(x => x.response).join(",") === "trust,report");
+  check("answers stored on the episode", r.routeDeviations[0].responses?.map(x => x.response).join(",") === "trust,follow_route,report");
   const rc = await Complaints.findOne({ _id: new mongoose.Types.ObjectId(report.body.complaintId) });
   check("route report linked to ride, passenger and driver", rc && String(rc.ride) === id && String(rc.driver) === String(mariamId) && rc.category === "route_deviation");
 
@@ -261,6 +283,23 @@ const DRIVER_START = [74.3520, 31.5230];
   check("admin logs in", !!adminTok);
   const ac = await api(adminTok, "GET", "/admin/complaints");
   check("admin sees both stand-alone complaints (route report + written)", ac.body.complaints?.filter(c => c.kind === "complaint" && String(c.ride?._id) === id).length === 2);
+
+  console.log("\nChoosing Route 2 on a longer trip");
+  const EMPORIUM = [74.2665, 31.4672];
+  const est2 = await api(sana, "POST", "/rides/estimate", { pickupCoordinates: PICKUP, dropoffCoordinates: EMPORIUM, rideType: "economy" });
+  const n2 = est2.body.routes?.length || 0;
+  console.log(`    (${n2} routes found for Gulberg → Emporium Mall)`);
+  check("a longer trip offers more than one route", n2 > 1);
+  if (n2 > 1) {
+    const b2 = await api(sana, "POST", "/rides", { pickupAddress: "Gulberg", dropoffAddress: "Emporium Mall, Johar Town", rideType: "economy",
+      pickupCoordinates: PICKUP, dropoffCoordinates: EMPORIUM, routeIndex: est2.body.routes[1].index });
+    const id2 = b2.body.ride?._id;
+    const o2 = await waitFor(drv, "ride:incoming", p => String(p.rideId) === String(id2));
+    const cr = o2?.chosenRoute || o2?.stops?.[0]?.chosenRoute;
+    check(`driver's request says "Route 2 of ${n2}"`, new RegExp(`^Route 2 of ${n2}`).test(cr?.label || ""), cr?.label);
+    check("…and it is the second route, not the fastest", Math.abs(cr?.distanceKm - est2.body.routes[1].distanceKm) < 0.05);
+    await api(sana, "PUT", `/rides/${id2}/cancel`, { reason: "Lifecycle test: route choice check" });
+  }
 
   // Clean-up: test complaints + rating, driver back offline
   await Complaints.deleteMany({ ride: new mongoose.Types.ObjectId(id) });

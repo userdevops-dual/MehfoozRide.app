@@ -11,6 +11,7 @@
 // all compatible with every passenger already in the pool.
 const mongoose = require("mongoose");
 const Ride     = require("../models/Ride");
+const routeMonitor = require("./routeMonitor");
 const User     = require("../models/User");
 const RidePool = require("../models/RidePool");
 const config   = require("../config/appConfig");
@@ -91,6 +92,8 @@ const offerPayload = async (lead) => {
     distanceKm:      r.distanceKm,
     durationMin:     r.estimatedDurationMinutes,
     moodPreference:  r.moodPreference,
+    // The road route the passenger chose — the driver is asked to follow it
+    chosenRoute:     routeMonitor.chosenRouteView(r),
   }));
   return {
     rideId:        lead._id,                 // accept/decline this id

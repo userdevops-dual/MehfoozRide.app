@@ -195,25 +195,77 @@ exports.reverse = async (lat, lng) => {
 
 // ── Road routes (with alternatives) between two points ───────────────────────
 // Returns [{ index, distanceKm, durationMin, coordinates: [[lat, lng], ...], summary }]
-exports.routes = async (from, to) => {
+const toRoute = (r) => ({
+  distanceKm:  Math.round(r.distance / 100) / 10,
+  durationMin: Math.max(1, Math.round(r.duration / 60)),
+  // a route through a via point has two legs — name both roads
+  summary:     [...new Set((r.legs || []).flatMap(l => String(l.summary || "").split(", ")).filter(Boolean))].slice(0, 2).join(", "),
+  // GeoJSON is [lng, lat] — return [lat, lng] for the app
+  coordinates: r.geometry.coordinates.map(([lng, lat]) => [round(lat), round(lng)]),
+});
+
+// Share of route a's points lying within ~60 m of route b
+const overlap = (a, b) => {
+  const step = Math.max(1, Math.floor(a.coordinates.length / 60));
+  let near = 0, n = 0;
+  for (let i = 0; i < a.coordinates.length; i += step) {
+    const [la, ln] = a.coordinates[i];
+    n++;
+    if (b.coordinates.some(([lb, nb]) => haversine(la, ln, lb, nb) < 0.06)) near++;
+  }
+  return n ? near / n : 1;
+};
+
+const MAX_CHOICES = 3;
+// The public routing server often returns a single route. For the passenger's
+// choice we look for more real road routes by asking for the route through a
+// point to the left and to the right of the straight line, halfway along. A
+// candidate is kept only if it is clearly different (≤ 70 % shared with the
+// others) and not much longer (≤ 1.5 × the fastest).
+const moreChoices = async (from, to, found) => {
+  const km = haversine(from.lat, from.lng, to.lat, to.lng);
+  if (km < 1.5 || found.length >= MAX_CHOICES) return found;
+  const mid = { lat: (from.lat + to.lat) / 2, lng: (from.lng + to.lng) / 2 };
+  const cos = Math.cos((mid.lat * Math.PI) / 180);
+  // unit vector perpendicular to the trip, in degrees (lng scaled by cos(lat))
+  const dx = (to.lng - from.lng) * cos, dy = to.lat - from.lat, len = Math.hypot(dx, dy) || 1;
+  const off = Math.min(3, Math.max(0.5, km * 0.22)) / 111;   // 0.5–3 km sideways
+  const vias = [1, -1].map(side => ({ lat: mid.lat + side * (dx / len) * off, lng: mid.lng - side * (dy / len) * off / cos }));
+  // steps=true: the routing server names the main roads only when steps are requested
+  const params = new URLSearchParams({ alternatives: "false", overview: "full", geometries: "geojson", steps: "true" });
+  const fastest = found[0];
+  for (const v of vias) {
+    if (found.length >= MAX_CHOICES) break;
+    try {
+      const data = await throttled(() => getJson(`${geo.routingUrl}/route/v1/driving/${from.lng},${from.lat};${v.lng},${v.lat};${to.lng},${to.lat}?${params}`));
+      const r = data.routes?.[0];
+      if (data.code !== "Ok" || !r) continue;
+      const cand = toRoute(r);
+      if (cand.distanceKm > fastest.distanceKm * 1.5) continue;
+      if (found.some(f => overlap(cand, f) > 0.7 || overlap(f, cand) > 0.7)) continue;
+      found.push(cand);
+    } catch { /* that side has no sensible road — skip it */ }
+  }
+  return found;
+};
+
+// choices: true → up to 3 distinct routes for the passenger to pick from (booking);
+// otherwise just what the routing server returns (ETAs, safe-point routes).
+exports.routes = async (from, to, { choices = false } = {}) => {
   const coords = `${from.lng},${from.lat};${to.lng},${to.lat}`;
   const params = new URLSearchParams({
-    alternatives: String(geo.maxAlternatives), overview: "full", geometries: "geojson", steps: "false",
+    alternatives: String(geo.maxAlternatives), overview: "full", geometries: "geojson", steps: choices ? "true" : "false",
   });
-  const key = `rt:${round(from.lat, 4)},${round(from.lng, 4)}>${round(to.lat, 4)},${round(to.lng, 4)}`;
+  const key = `rt:${choices ? "c:" : ""}${round(from.lat, 4)},${round(from.lng, 4)}>${round(to.lat, 4)},${round(to.lng, 4)}`;
   return cached(key, async () => {
     const data = await getJson(`${geo.routingUrl}/route/v1/driving/${coords}?${params}`);
     if (data.code !== "Ok" || !data.routes?.length) {
       throw new GeoError(data.code === "NoRoute" ? "No road route was found between these places." : "Route could not be calculated.", 422);
     }
-    return data.routes.slice(0, geo.maxAlternatives).map((r, index) => ({
-      index,
-      distanceKm:  Math.round(r.distance / 100) / 10,
-      durationMin: Math.max(1, Math.round(r.duration / 60)),
-      summary:     r.legs?.[0]?.summary || "",
-      // GeoJSON is [lng, lat] — return [lat, lng] for the app
-      coordinates: r.geometry.coordinates.map(([lng, lat]) => [round(lat), round(lng)]),
-    }));
+    let list = data.routes.slice(0, geo.maxAlternatives).map(toRoute);
+    if (choices) list = await moreChoices(from, to, list);
+    // fastest first, numbered in that order (Route 1, Route 2, …)
+    return list.sort((a, b) => a.durationMin - b.durationMin || a.distanceKm - b.distanceKm).map((r, index) => ({ index, ...r }));
   });
 };
 
@@ -242,15 +294,19 @@ const instructionOf = (st) => {
   }
 };
 
-exports.navigate = async (from, to) => {
-  const coords = `${from.lng},${from.lat};${to.lng},${to.lat}`;
+exports.navigate = async (from, to, via = []) => {
+  // via: points the route must pass through (the passenger's chosen route)
+  const coords = [from, ...via, to].map(p => `${p.lng},${p.lat}`).join(";");
   const params = new URLSearchParams({ alternatives: "false", overview: "full", geometries: "geojson", steps: "true" });
-  const key = `nav:${round(from.lat, 4)},${round(from.lng, 4)}>${round(to.lat, 4)},${round(to.lng, 4)}`;
+  const key = `nav:${[from, ...via, to].map(p => `${round(p.lat, 4)},${round(p.lng, 4)}`).join(">")}`;
   return cached(key, async () => {
     const data = await getJson(`${geo.routingUrl}/route/v1/driving/${coords}?${params}`);
     const r = data.routes?.[0];
     if (data.code !== "Ok" || !r) throw new GeoError("Route could not be calculated.", 422);
-    const steps = (r.legs?.[0]?.steps || [])
+    const legs = r.legs || [];
+    const steps = legs.flatMap((leg, li) => (leg.steps || []).filter(st =>
+        // a via point is not a stop: drop its "arrive" and the next leg's "depart"
+        !(st.maneuver?.type === "arrive" && li < legs.length - 1) && !(st.maneuver?.type === "depart" && li > 0)))
       .filter(st => st.distance > 0 || st.maneuver?.type === "arrive")
       .map(st => ({
         instruction: instructionOf(st),
@@ -265,6 +321,107 @@ exports.navigate = async (from, to) => {
       steps,
     };
   });
+};
+
+// ── Directions ALONG a given route (the passenger's chosen one) ──────────────
+// OSRM "match" snaps the route's own points to the roads and returns
+// turn-by-turn steps that follow exactly that path (asking for a route through
+// many via points instead can add loops around blocks). If the driver is away
+// from the route, a normal route first brings her back to it.
+const stepsOf = (legs) => legs.flatMap((leg, li) => (leg.steps || []).filter(st =>
+    !(st.maneuver?.type === "arrive" && li < legs.length - 1) && !(st.maneuver?.type === "depart" && li > 0)))
+  .filter(st => st.distance > 0 || st.maneuver?.type === "arrive")
+  .map(st => ({
+    instruction: instructionOf(st),
+    distanceM:   Math.round(st.distance),
+    durationMin: Math.round((st.duration / 60) * 10) / 10,
+    at:          st.maneuver?.location ? [round(st.maneuver.location[1]), round(st.maneuver.location[0])] : null,
+  }));
+
+// Whole chosen route → road-snapped line + steps (once per route, cached).
+// The public server matches at most ~10 points per request, so the route is
+// sampled every ~250 m and matched in overlapping pieces of 10 points.
+const MATCH_POINTS = 10;
+const alongWhole = (line) => {
+  const key = `alongw:${line.length}:${line.slice(0, 1).concat(line.slice(-1), [line[Math.floor(line.length / 2)]]).map(p => `${round(p[1], 5)},${round(p[0], 5)}`).join(">")}`;
+  return cached(key, async () => {
+    // sample by distance, always keeping the first and last point
+    const pts = [line[0]];
+    let acc = 0;
+    for (let k = 1; k < line.length; k++) {
+      acc += haversine(line[k - 1][1], line[k - 1][0], line[k][1], line[k][0]);
+      if (acc >= 0.25 || k === line.length - 1) { pts.push(line[k]); acc = 0; }
+    }
+    const chunks = [];
+    for (let k = 0; k < pts.length - 1; k += MATCH_POINTS - 1) chunks.push(pts.slice(k, k + MATCH_POINTS));
+    const coords = [], steps = [];
+    let distanceKm = 0, durationMin = 0;
+    for (let c = 0; c < chunks.length; c++) {
+      const ch = chunks[c];
+      if (ch.length < 2) continue;
+      // built by hand: the routing server rejects an encoded ";" (%3B)
+      const q = `steps=true&geometries=geojson&overview=full&radiuses=${ch.map(() => "30").join(";")}`;
+      const data = await throttled(() => getJson(`${geo.routingUrl}/match/v1/driving/${ch.map(p => `${p[0]},${p[1]}`).join(";")}?${q}`));
+      const m = data.matchings?.[0];
+      if (data.code !== "Ok" || !m || data.matchings.length > 1) throw new GeoError("Route could not be followed.", 422);
+      const g = m.geometry.coordinates.map(([lng, lat]) => [round(lat), round(lng)]);
+      coords.push(...(c === 0 ? g : g.slice(1)));
+      let st = stepsOf(m.legs || []);
+      if (c > 0) st = st.filter(x => !/^Head out/.test(x.instruction));
+      if (c < chunks.length - 1) st = st.filter(x => x.instruction !== "You have arrived");
+      steps.push(...st);
+      distanceKm += m.distance / 1000; durationMin += m.duration / 60;
+    }
+    // where each step happens along the line (index of the nearest point)
+    for (const st of steps) {
+      if (!st.at) { st.idx = coords.length - 1; continue; }
+      let b = 0, bd = Infinity;
+      coords.forEach(([la, ln], k) => { const d = (la - st.at[0]) ** 2 + (ln - st.at[1]) ** 2; if (d < bd) { bd = d; b = k; } });
+      st.idx = b;
+    }
+    // drop consecutive duplicates created at piece boundaries ("Continue" twice)
+    const clean = steps.filter((st, k) => !(k > 0 && st.instruction === steps[k - 1].instruction && st.idx - steps[k - 1].idx < 3));
+    return { coords, steps: clean, distanceKm, durationMin };
+  });
+};
+
+// line: [[lng, lat], ...] the chosen route; from: { lat, lng } the car
+exports.navigateAlong = async (from, line) => {
+  const whole = await alongWhole(line);
+  const c = whole.coords;
+  // nearest point of the (snapped) route to the car
+  let near = 0, nearKm = Infinity;
+  c.forEach(([la, ln], k) => { const d = haversine(from.lat, from.lng, la, ln); if (d < nearKm) { nearKm = d; near = k; } });
+  const offRoute = nearKm > 0.08;
+  // rejoin a little ahead so she is not sent backwards
+  const start = Math.min(c.length - 1, near + (offRoute ? 2 : 0));
+  const rest = c.slice(start);
+  const legKm = (a, b) => { let k = 0; for (let x = a + 1; x <= b; x++) k += haversine(c[x - 1][0], c[x - 1][1], c[x][0], c[x][1]); return k; };
+  const restKm = legKm(start, c.length - 1);
+  const minPerKm = whole.distanceKm > 0 ? whole.durationMin / whole.distanceKm : 2;
+
+  let steps = whole.steps.filter(st => st.idx > start).map(({ idx, ...st }) => st);
+  const next = whole.steps.find(st => st.idx > start);
+  if (next && steps.length) steps[0] = { ...steps[0], distanceM: Math.round(legKm(start, next.idx) * 1000) };   // distance to the next turn
+  if (!steps.length) steps = [{ instruction: "You have arrived", distanceM: 0, durationMin: 0, at: rest[rest.length - 1] }];
+
+  let lead = null;
+  if (offRoute) {
+    const j = rest[0];
+    lead = await exports.navigate(from, { lat: j[0], lng: j[1] });
+    const ls = lead.steps.filter(st => st.instruction !== "You have arrived");
+    if (ls.length) ls[ls.length - 1] = { ...ls[ls.length - 1], instruction: `${ls[ls.length - 1].instruction} — back onto the passenger's route` };
+    lead = { ...lead, steps: ls };
+  }
+  const km = (lead?.distanceKm || 0) + restKm;
+  const min = (lead?.durationMin || 0) + restKm * minPerKm;
+  return {
+    distanceKm:  Math.round(km * 10) / 10,
+    durationMin: Math.max(1, Math.round(min)),
+    coordinates: [...(lead?.coordinates || []), ...rest],
+    steps:       [...(lead?.steps || []), ...steps],
+    rejoining:   !!lead,
+  };
 };
 
 // ── Nearby safe places from OpenStreetMap (Overpass API) ───────────────────

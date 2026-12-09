@@ -47,7 +47,7 @@ const MIN_TRIP_KM = 0.3;
 
 const planRoutes = async (pickup, dropoff) => {
   try {
-    const routes = await geo.routes(pickup, dropoff);
+    const routes = await geo.routes(pickup, dropoff, { choices: true });
     return { source: "osrm", routes };
   } catch (e) {
     const straightKm = haversine(pickup.lat, pickup.lng, dropoff.lat, dropoff.lng);
@@ -161,6 +161,7 @@ exports.bookRide = async (req, res) => {
         distanceKm:  route.distanceKm,
         durationMin: route.durationMin,
         summary:     route.summary,
+        optionsCount: plan.routes.length,
         coordinates: route.coordinates.map(([lat, lng]) => [lng, lat]),
       },
       estimatedFare:    fare.total,
@@ -334,6 +335,7 @@ exports.acceptRide = async (req, res) => {
       distanceKm:        r.distanceKm,
       durationMin:       r.estimatedDurationMinutes,
       moodPreference:    r.moodPreference,
+      chosenRoute:       routeMonitor.chosenRouteView(r),   // she chose it; the driver follows it
       status:            r.status,
     }));
 
@@ -845,6 +847,7 @@ exports.getRideById = async (req, res) => {
     if (out.driver) { out.driver.photo = out.driver.profilePhoto ? `/api/driver/${out.driver._id}/photo` : null; delete out.driver.profilePhoto; delete out.driver.cnicImages; }
     out.lifecycle = lifecycleOf(ride);
     out.plannedRoute = routeMonitor.plannedLine(ride);   // [[lng, lat], ...] for the map
+    out.routeLabel = routeMonitor.routeLabel(ride);      // "Route 2 of 3 via …"
     if (out.driver?.driverDetails && req.user.role !== "admin") {
       // document keys, CNIC and licence numbers are for admins only
       for (const k of ["cnicPhoto", "licensePhoto", "registrationPhoto", "cnicNumber", "licenseNumber", "backgroundNotes"]) delete out.driver.driverDetails[k];
@@ -1099,7 +1102,7 @@ exports.cancelSafePointRequest = async (req, res) => {
 //  Recorded against the latest deviation episode. Never pauses monitoring:
 //  the next time the car leaves the planned route she is alerted again.
 // ════════════════════════════════════════
-const DEVIATION_RESPONSES = ["trust", "review", "report", "sos"];
+const DEVIATION_RESPONSES = ["trust", "review", "report", "sos", "follow_route", "safe_drop"];
 exports.respondToDeviation = async (req, res) => {
   try {
     const { response, details } = req.body || {};
@@ -1112,6 +1115,14 @@ exports.respondToDeviation = async (req, res) => {
     const location = ride.driver?.location?.coordinates?.length === 2 ? ride.driver.location.coordinates : undefined;
     episode.responses.push({ response, at: new Date(), location });
     await ride.save();
+
+    // "Follow my route": the driver is told at once, with the route drawn on her map
+    if (response === "follow_route") {
+      realtime.toUser(ride.driver._id, "ride:follow-route-request", {
+        rideId: ride._id, routeLabel: routeMonitor.routeLabel(ride), chosenRoute: routeMonitor.chosenRouteView(ride),
+        message: `The passenger asks you to follow her chosen route: ${routeMonitor.routeLabel(ride)}.`,
+      });
+    }
 
     let complaint = null;
     if (response === "report") {
@@ -1181,11 +1192,12 @@ exports.getRideComplaints = async (req, res) => {
 // ════════════════════════════════════════
 exports.driverNavigation = async (req, res) => {
   try {
-    const ride = await Ride.findById(req.params.id).select("driver status pickupLocation dropoffLocation");
+    const ride = await Ride.findById(req.params.id).select("driver status pickupLocation dropoffLocation preferredRoute");
     if (!ride || !isDriver(ride, req.user)) return res.status(404).json({ success: false, message: "Ride not found" });
     if (!["accepted", "arrived", "in_progress"].includes(ride.status)) {
       return res.status(400).json({ success: false, message: `No navigation while the ride is ${ride.status}` });
     }
+    const chosen = { routeLabel: routeMonitor.routeLabel(ride), chosenRoute: routeMonitor.chosenRouteView(ride) };
     let from = null;
     const lat = Number(req.query.lat), lng = Number(req.query.lng);
     if (Number.isFinite(lat) && Number.isFinite(lng) && inServiceArea({ lat, lng })) from = { lat, lng };
@@ -1200,9 +1212,18 @@ exports.driverNavigation = async (req, res) => {
       if (target === "pickup") return res.status(409).json({ success: false, code: "NO_GPS", message: "Your GPS location is not available yet. Turn on location to get directions." });
       from = fromLngLat(ride.pickupLocation.coordinates);
     }
+    // On the trip, directions go ALONG the passenger's chosen route (from the
+    // point nearest the car); a driver who left it is led back onto it first.
+    const line = ride.preferredRoute?.coordinates;
+    const along = target === "dropoff" && ride.preferredRoute?.source === "osrm" && line?.length > 1;
     try {
-      const nav = await geo.navigate(from, fromLngLat(dest.coordinates));
-      res.json({ success: true, target, destination: dest, from: [from.lat, from.lng], source: "osrm", ...nav });
+      let nav, follows = false;
+      if (along) {
+        try { nav = await geo.navigateAlong(from, line); follows = true; }
+        catch (e) { nav = null; }               // routing server could not follow it: fastest road instead
+      }
+      if (!nav) nav = await geo.navigate(from, fromLngLat(dest.coordinates));
+      res.json({ success: true, target, destination: dest, from: [from.lat, from.lng], source: "osrm", followsChosenRoute: follows, ...chosen, ...nav });
     } catch (e) {
       const km = haversine(from.lat, from.lng, dest.coordinates[1], dest.coordinates[0]);
       res.json({
@@ -1210,6 +1231,7 @@ exports.driverNavigation = async (req, res) => {
         distanceKm: Math.round(km * 1.3 * 10) / 10, durationMin: Math.max(1, Math.round(km * 1.3 * 3)),
         coordinates: [[from.lat, from.lng], [dest.coordinates[1], dest.coordinates[0]]], steps: [],
         warning: "Road routing is unavailable right now — straight line shown.",
+        ...chosen,
       });
     }
   } catch (error) {

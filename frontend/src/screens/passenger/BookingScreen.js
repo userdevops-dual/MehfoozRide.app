@@ -372,7 +372,7 @@ export default function BookingScreen({ navigation }) {
           {/* Routes */}
           {pickup && dropoff && (
             <View>
-              <Text style={styles.sectionTitle}>🛣️ Choose your route</Text>
+              <Text style={styles.sectionTitle}>🛣️ Choose your route{estimate.routes.length > 1 ? ` (${estimate.routes.length} routes found)` : ''}</Text>
               {estimate.loading && <View style={styles.infoRow}><ActivityIndicator color={C.rose} /><Text style={styles.infoText}>  Calculating routes…</Text></View>}
               {!!estimate.error && (
                 <View style={styles.warnBanner}>
@@ -389,7 +389,7 @@ export default function BookingScreen({ navigation }) {
                   <View style={[styles.routeSwatch, { backgroundColor: i === selectedRoute ? ROUTE_COLORS.selected : ROUTE_COLORS.other }]} />
                   <View style={{ flex: 1 }}>
                     <Text style={[styles.routeTitle, i === selectedRoute && { color: C.rose }]}>
-                      {i === 0 ? 'Recommended route' : `Alternative ${i}`}{r.summary ? ` · via ${r.summary}` : ''}
+                      Route {i + 1}{i === 0 ? ' (fastest)' : ''}{r.summary ? ` · via ${r.summary}` : ''}
                     </Text>
                     <Text style={styles.routeSub}>{r.distanceKm} km · about {r.durationMin} min</Text>
                   </View>
@@ -399,7 +399,7 @@ export default function BookingScreen({ navigation }) {
               ))}
               {estimate.routes.length > 0 && (
                 <Text style={styles.hint}>
-                  Your chosen route is saved with the ride so we can alert you if the driver goes far off it.
+                  Tap a route on the list or the map. Your driver sees Route {selectedRoute + 1} and is asked to follow it — if she goes a different way you get an alert.
                   {estimate.routes.length === 1 ? ' No alternative route was found for this trip.' : ''}
                 </Text>
               )}

@@ -56,6 +56,7 @@ const RideSchema = new mongoose.Schema(
       distanceKm:  { type: Number, default: 0 },
       durationMin: { type: Number, default: 0 },
       summary:     { type: String, default: "" },
+      optionsCount:{ type: Number, default: 1 },               // how many routes she could choose from
       coordinates: { type: [[Number]], default: undefined },   // [[lng, lat], ...]
     },
 
@@ -109,7 +110,7 @@ const RideSchema = new mongoose.Schema(
         thresholdM:    { type: Number },
         // What the passenger chose on the alert. Monitoring continues whatever she picks.
         responses: [{
-          response: { type: String, enum: ["trust", "review", "report", "sos"] },
+          response: { type: String, enum: ["trust", "review", "report", "sos", "follow_route", "safe_drop"] },
           at:       { type: Date, default: Date.now },
           location: { type: [Number], default: undefined },   // driver's [lng, lat] at that moment
         }],

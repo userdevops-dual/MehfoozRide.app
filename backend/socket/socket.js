@@ -173,7 +173,8 @@ const initSocket = (io) => {
               rideId: ride._id, status: 'deviated', coordinates, offRouteM: progress.offRouteM,
               message: again
                 ? `⚠️ The driver is now about ${progress.offRouteM} m away from the planned route — further than before.`
-                : `⚠️ The driver appears to be travelling on a different route than the planned route (about ${progress.offRouteM} m off).`,
+                : `⚠️ The driver appears to be travelling on a different route than the planned route — she is not following your chosen ${routeMonitor.routeLabel(ride)} (about ${progress.offRouteM} m off).`,
+              routeLabel: routeMonitor.routeLabel(ride),
             };
             io.to(passengerRoom).emit('ride:route-deviation', alert);
             io.to('admins').emit('admin:route-deviation', { ...alert, passengerName: ride.passenger.name });

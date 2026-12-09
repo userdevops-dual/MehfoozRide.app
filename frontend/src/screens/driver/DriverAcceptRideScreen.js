@@ -42,6 +42,16 @@ const MoodBadge = ({ mood }) => {
     </View>
   );
 };
+// The route the passenger chose at booking ("Route 2 of 3 via Canal Road")
+const ChosenRoute = ({ route, following }) => !route ? null : (
+  <View style={styles.chosenRoute}>
+    <Text style={styles.chosenRouteTxt}>🛣️ Passenger's route: {route.label}</Text>
+    <Text style={styles.chosenRouteSub}>
+      {route.distanceKm ? `${route.distanceKm} km · ~${route.durationMin} min · ` : ''}
+      {following ? 'Navigation below follows this route.' : 'Please follow this route — she is alerted if you take another way.'}
+    </Text>
+  </View>
+);
 const fmtDist = (m) => (m >= 1000 ? `${(m / 1000).toFixed(1)} km` : `${Math.max(10, Math.round(m / 10) * 10)} m`);
 // How often the route is recalculated while driving, and after how far a move
 const NAV_REFRESH_MS = 20000;
@@ -157,9 +167,21 @@ export default function DriverAcceptRideScreen({ navigation, route }) {
         setSafeReq(null);
         Alert.alert('Request withdrawn', 'The passenger cancelled her safe drop-off request. Continue to the original destination.');
       }),
+      onEvent('ride:follow-route-request', d => {
+        if (!mine(d?.rideId)) return;
+        Vibration.vibrate([0, 500, 200, 500]);
+        navFrom.current = null;                  // directions back onto her route
+        Alert.alert("🛣️ Please follow the passenger's route", `${d.message}
+
+The pink line on your map is her route. Navigation will guide you back to it.`);
+      }),
       onEvent('ride:destination-changed', d => {
         if (!mine(d?.rideId) || !d.dropoffLocation) return;
-        updateStop(d.rideId, { dropoffAddress: d.dropoffLocation.address, dropoffCoordinates: d.dropoffLocation.coordinates, ...(d.estimatedFare != null ? { fare: d.estimatedFare } : {}) });
+        updateStop(d.rideId, {
+          dropoffAddress: d.dropoffLocation.address, dropoffCoordinates: d.dropoffLocation.coordinates,
+          ...(d.estimatedFare != null ? { fare: d.estimatedFare } : {}),
+          ...(d.plannedRoute?.length > 1 ? { chosenRoute: { label: `Safe drop-off: ${d.point?.name || 'safe point'}`, coordinates: d.plannedRoute.map(([lng, lat]) => [lat, lng]) } } : {}),
+        });
         navFrom.current = null;          // recalculate navigation to the new destination
       }),
       onEvent('sos:raised', d => {
@@ -370,7 +392,10 @@ export default function DriverAcceptRideScreen({ navigation, route }) {
     }),
     ...Object.values(safePts).flat().map(sp => ({ id: `safe-${sp._id}`, latitude: sp.coordinates[1], longitude: sp.coordinates[0], emoji: '⭐', label: `Safe point: ${sp.name}` })),
   ];
+  const chosenLines = shown.filter(s => s.chosenRoute?.coordinates?.length > 1 && s.status !== 'completed')
+    .map((s, i) => ({ id: `chosen-${i}`, coordinates: s.chosenRoute.coordinates, color: C.rose, weight: 7, opacity: 0.45 }));
   const mapRoutes = [
+    ...chosenLines,
     ...(nav?.coordinates?.length > 1 ? [{ id: 'nav', coordinates: nav.coordinates, color: nav.target === 'pickup' ? '#2D7FF9' : C.rose, weight: 6, opacity: 0.85, dashed: nav.source === 'straight_line' }] : []),
     ...(safeReq?.route?.coordinates && !safeReq.acknowledged ? [{ id: 'to-safe', coordinates: safeReq.route.coordinates, color: C.success, weight: 5 }] : []),
   ];
@@ -494,7 +519,7 @@ export default function DriverAcceptRideScreen({ navigation, route }) {
         {phase === 'active' && stop && ACTIVE.includes(stop.status) && (
           <View style={styles.navCard}>
             <Text style={styles.navHead}>
-              🧭 {nav?.target === 'dropoff' ? 'To destination' : 'To pickup'}
+              🧭 {nav?.target === 'dropoff' ? (nav?.followsChosenRoute ? `To destination along ${nav.routeLabel}` : 'To destination') : 'To pickup'}
               {nav ? ` · ${nav.distanceKm} km · ~${nav.durationMin} min` : ''}
             </Text>
             {nav?.steps?.length > 0 ? (
@@ -546,6 +571,7 @@ export default function DriverAcceptRideScreen({ navigation, route }) {
                   </View>
                 </View>
                 <MoodBadge mood={s.moodPreference} />
+                <ChosenRoute route={s.chosenRoute} />
                 <View style={styles.routeBox}>
                   <View style={styles.routeRow}><View style={[styles.dot, { backgroundColor: C.success }]} /><Text style={styles.routeText} numberOfLines={2}>{s.pickupAddress}</Text></View>
                   <View style={styles.routeLine} />
@@ -604,6 +630,7 @@ export default function DriverAcceptRideScreen({ navigation, route }) {
                   </View>
                 </View>
                 <MoodBadge mood={stop.moodPreference} />
+                <ChosenRoute route={stop.chosenRoute} following={stop.status === 'in_progress' && nav?.followsChosenRoute} />
                 <View style={styles.routeBox}>
                   <View style={styles.routeRow}><View style={[styles.dot, { backgroundColor: C.success }]} /><Text style={styles.routeText} numberOfLines={2}>{stop.pickupAddress}</Text></View>
                   <View style={styles.routeLine} />
@@ -682,6 +709,9 @@ export default function DriverAcceptRideScreen({ navigation, route }) {
 }
 
 const styles = StyleSheet.create({
+  chosenRoute:      { backgroundColor: '#FCE4EC', borderRadius: 12, paddingVertical: 8, paddingHorizontal: 12, marginTop: 8, borderLeftWidth: 4, borderLeftColor: C.rose },
+  chosenRouteTxt:   { fontSize: 13, fontWeight: '900', color: C.rose },
+  chosenRouteSub:   { fontSize: 11, color: C.text, marginTop: 2 },
   moodBadge:        { borderRadius: 12, paddingVertical: 8, paddingHorizontal: 12, marginTop: 10 },
   moodBadgeTxt:     { fontSize: 13, fontWeight: '900', letterSpacing: 0.3 },
   moodBadgeSub:     { fontSize: 11, marginTop: 2, fontWeight: '600' },

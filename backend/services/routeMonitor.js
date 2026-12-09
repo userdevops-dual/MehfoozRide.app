@@ -100,4 +100,26 @@ const check = (ride, point, accuracyM) => {
 
 const forget = rideId => streaks.delete(String(rideId));
 
-module.exports = { check, progressOf, locate, plannedLine, distM, forget };
+// "Route 2 of 3 via Canal Road" — the route the passenger chose at booking
+const routeLabel = ride => {
+  const r = ride.preferredRoute || {};
+  if (/^Safe drop-off/.test(r.summary || "")) return r.summary;
+  if (r.source === "straight_line") return "Direct route (approximate)";
+  const n = (r.index || 0) + 1, of = r.optionsCount || 1;
+  return `Route ${n}${of > 1 ? ` of ${of}` : ""}${r.summary ? ` via ${r.summary}` : ""}`;
+};
+
+// What the driver app needs to draw it: [[lat, lng], ...] (thinned to ≤ 250 points)
+const chosenRouteView = ride => {
+  const r = ride.preferredRoute || {};
+  const line = plannedLine(ride);
+  const step = Math.max(1, Math.ceil(line.length / 250));
+  const pts = line.filter((_, i) => i % step === 0 || i === line.length - 1).map(([lng, lat]) => [lat, lng]);
+  return {
+    label: routeLabel(ride), number: (r.index || 0) + 1, optionsCount: r.optionsCount || 1,
+    summary: r.summary || "", distanceKm: r.distanceKm, durationMin: r.durationMin, source: r.source,
+    coordinates: pts,
+  };
+};
+
+module.exports = { check, progressOf, locate, plannedLine, distM, forget, routeLabel, chosenRouteView };
