@@ -92,6 +92,8 @@ export const rideAPI = {
   navigation: (rideId, here) => api.get(`/rides/${rideId}/navigation`, { params: here ? { lat: here.latitude, lng: here.longitude } : {}, timeout: 30000 }).then(r => r.data),
   guardianSms:      (rideId, event, results) => api.post(`/rides/${rideId}/guardian-sms`, { event, results }).then(r => r.data),
   getById:   (rideId)     => api.get(`/rides/${rideId}`).then(r => r.data),
+  // Driver: her unfinished trip (to resume it after the app restarts)
+  driverCurrent: ()        => api.get('/rides/driver/current').then(r => r.data),
   // { as?: 'passenger', status?: 'completed'|'cancelled'|'active', page?, limit? }
   getMyRides:(params = {}) => api.get('/rides/my-rides', { params: typeof params === 'string' ? { as: params } : params }).then(r => r.data),
   confirmPayment: (rideId, status, note) => api.put(`/rides/${rideId}/payment`, { status, note }).then(r => r.data),

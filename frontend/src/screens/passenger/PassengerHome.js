@@ -7,6 +7,7 @@ import { useAuth } from '../../context/AuthContext';
 import OSMMap from '../../components/OSMMap';
 import { watchLocation, openLocationSettings, LocationError, LOW_ACCURACY_METERS } from '../../services/location';
 import { Badge } from '../../components/UI';
+import { rideAPI } from '../../services/api';
 import { C, GRAD } from '../../utils/theme';
 
 export default function PassengerHome({ navigation }) {
@@ -32,6 +33,26 @@ export default function PassengerHome({ navigation }) {
   useFocusEffect(useCallback(() => {
     startWatching();
     return () => stopRef.current?.();
+  }, []));
+
+  // If the app was closed during a ride, take her straight back to it
+  useFocusEffect(useCallback(() => {
+    let alive = true;
+    rideAPI.getMyRides({ status: 'active', limit: 1 })
+      .then(res => {
+        const row = res?.rides?.[0];
+        const id = row?._id || row?.id;
+        return id ? rideAPI.getById(id) : null;
+      })
+      .then(res => {
+        const ride = res?.ride;
+        if (!alive || !ride) return;
+        if (ride.status === 'requested') navigation.navigate('FindingDriver', { ride });
+        else if (ride.status === 'in_progress') navigation.navigate('ActiveRide', { ride, driver: ride.driver });
+        else if (['accepted', 'arrived'].includes(ride.status)) navigation.navigate('DriverFound', { ride, driver: ride.driver });
+      })
+      .catch(() => {});
+    return () => { alive = false; };
   }, []));
 
   const quickActions = [

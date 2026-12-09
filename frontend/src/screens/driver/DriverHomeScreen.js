@@ -8,7 +8,7 @@ import {useAuth} from '../../context/AuthContext';
 import {Badge, Card} from '../../components/UI';
 import {emitDriverLocation, onIncomingRide, onDriverStatus} from '../../services/socket';
 import {requestLocationPermission} from '../../services/location';
-import {driverAPI} from '../../services/api';
+import {driverAPI, rideAPI} from '../../services/api';
 import {C, GRAD} from '../../utils/theme';
 
 export default function DriverHomeScreen({navigation}) {
@@ -31,6 +31,13 @@ export default function DriverHomeScreen({navigation}) {
     const offStatus = onDriverStatus(({isOnline: online}) => setIsOnline(!!online));
     return () => offStatus && offStatus();
   }, []);
+
+  // If the app was closed in the middle of a trip, take her straight back to it
+  useEffect(() => navigation.addListener('focus', () => {
+    rideAPI.driverCurrent()
+      .then(res => { if (res?.active && navigation.isFocused()) navigation.navigate('DriverAcceptRide', { resume: res.stops }); })
+      .catch(() => {});
+  }), []);
 
   // Fresh numbers whenever she comes back here (e.g. after finishing a ride)
   useEffect(() => navigation.addListener('focus', () => {

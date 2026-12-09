@@ -323,7 +323,23 @@ exports.acceptRide = async (req, res) => {
     }
 
     // Driver-facing view: no guardian contacts, no OTPs
-    const stops = rides.map(r => ({
+    const stops = rides.map(driverStop);
+
+    res.status(200).json({
+      success: true,
+      message: rides.length > 1 ? `Pool accepted — ${rides.length} passengers. Navigate to the first pickup.` : "Ride accepted! Navigate to pickup location.",
+      isPooled: rides.length > 1,
+      stops,
+      ride: stops[0],
+    });
+
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Driver-facing view of one passenger's ride: no guardian contacts, no OTPs
+const driverStop = (r) => ({
       rideId:            r._id,
       passengerName:     r.passenger.name,
       passengerPhone:    r.passenger.phone,
@@ -337,16 +353,19 @@ exports.acceptRide = async (req, res) => {
       moodPreference:    r.moodPreference,
       chosenRoute:       routeMonitor.chosenRouteView(r),   // she chose it; the driver follows it
       status:            r.status,
-    }));
+});
 
-    res.status(200).json({
-      success: true,
-      message: rides.length > 1 ? `Pool accepted — ${rides.length} passengers. Navigate to the first pickup.` : "Ride accepted! Navigate to pickup location.",
-      isPooled: rides.length > 1,
-      stops,
-      ride: stops[0],
-    });
-
+// ════════════════════════════════════════
+//  @route  GET /api/rides/driver/current
+//  The driver's unfinished trip, so her app can resume it after a restart
+// ════════════════════════════════════════
+exports.driverCurrentTrip = async (req, res) => {
+  try {
+    if (req.user.role !== "driver") return res.status(403).json({ success: false, message: "Drivers only" });
+    const rides = await Ride.find({ driver: req.user.id, status: { $in: ["accepted", "arrived", "in_progress"] } })
+      .populate("passenger", "name phone").sort({ createdAt: 1 });
+    const stops = rides.map(driverStop);
+    res.json({ success: true, active: stops.length > 0, stops, ride: stops[0] || null });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }

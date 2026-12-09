@@ -6,7 +6,7 @@ const {
   completeRide, cancelRide, submitRating,
   getMyRides, getRideById, activateSOS, getLiveFare,
   addSafePoint, removeSafePoint, requestSafePoint, acknowledgeSafePoint, confirmPayment, liveRide, recordGuardianSms,
-  cancelSafePointRequest, respondToDeviation, submitComplaint, getRideComplaints, driverNavigation,
+  cancelSafePointRequest, respondToDeviation, submitComplaint, getRideComplaints, driverNavigation, driverCurrentTrip,
 } = require('../controllers/rideController');
 const { protect } = require('../middleware/auth');
 
@@ -20,6 +20,7 @@ router.use(protect);
 router.post('/estimate',          estimateRide);  // routes + fare before booking
 router.post('/',                  bookRide);
 router.get('/my-rides',           getMyRides);
+router.get('/driver/current',     driverCurrentTrip);  // resume an unfinished trip
 router.get('/:id',                getRideById);
 router.put('/:id/accept',         acceptRide);
 router.put('/:id/decline',        declineRide);

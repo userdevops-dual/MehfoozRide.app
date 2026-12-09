@@ -78,12 +78,14 @@ const fmt = s => `${Math.floor(s / 60).toString().padStart(2, '0')}:${(s % 60).t
 
 export default function DriverAcceptRideScreen({ navigation, route }) {
   const initialOffer = route?.params?.rideData || route?.params?.rideRequest || {};
-  const requestId = initialOffer?.rideId;
+  // An unfinished trip reopened after the app restarted (from DriverHome)
+  const resumed = (route?.params?.resume || []).map(s => ({ ...s, otpFailures: 0 }));
+  const requestId = initialOffer?.rideId || resumed[0]?.rideId;
 
-  const [phase,    setPhase]    = useState('incoming');   // incoming | active | done
+  const [phase,    setPhase]    = useState(resumed.length ? 'active' : 'incoming');   // incoming | active | done
   const [offer,    setOffer]    = useState(initialOffer);
-  const [stops,    setStops]    = useState([]);           // one per passenger after accepting
-  const [current,  setCurrent]  = useState(null);         // rideId of the passenger being handled
+  const [stops,    setStops]    = useState(resumed);      // one per passenger after accepting
+  const [current,  setCurrent]  = useState((resumed.find(s => s.status === 'in_progress') || resumed[0])?.rideId || null);  // rideId of the passenger being handled
   const [otp,      setOtp]      = useState('');
   const [loading,  setLoading]  = useState(false);
   const [now,      setNow]      = useState(Date.now());
