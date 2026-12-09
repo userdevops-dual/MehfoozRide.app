@@ -18,6 +18,7 @@ for /f "skip=1 tokens=1,2" %%a in ('"%ADB%" devices') do (
     set FOUND=1
     "%ADB%" -s %%a reverse tcp:5000 tcp:5000 >nul 2>&1
     "%ADB%" -s %%a reverse tcp:8081 tcp:8081 >nul 2>&1
+    "%ADB%" -s %%a shell am force-stop com.testapp2 >nul 2>&1
     "%ADB%" -s %%a shell am start -a android.intent.action.VIEW -d "exp+mehfoozride://expo-development-client/?url=http%%3A%%2F%%2Flocalhost%%3A8081" com.testapp2 >nul 2>&1
     echo  [OK] %%a  jod diya aur app khol di
   )

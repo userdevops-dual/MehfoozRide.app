@@ -73,6 +73,7 @@ while ($true) {
     }
     if (-not $ready.ContainsKey($d)) {
       # open the app directly on the project (skips the dev-client launcher)
+      & $adb -s $d shell am force-stop $pkg 2>&1 | Out-Null
       & $adb -s $d shell am start -a android.intent.action.VIEW -d $link $pkg 2>&1 | Out-Null
       Write-Host ("[{0}] {1}: Mehfooz Ride opened" -f (Get-Date -Format HH:mm:ss), $d) -ForegroundColor Green
       $ready[$d] = $true
