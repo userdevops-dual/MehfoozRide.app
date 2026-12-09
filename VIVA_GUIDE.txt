@@ -1,0 +1,87 @@
+=====================================================
+   MEHFOOZ RIDE - VIVA DAY GUIDE (bina Claude ke)
+=====================================================
+
+-----------------------------------------------------
+A. VIVA SE PEHLE (ghar par, ek din pehle)
+-----------------------------------------------------
+1. Laptop aur phone poore charge karein. Laptop ka charger aur
+   phone ka USB cable saath rakhein (wohi cable jo abhi chal raha hai).
+2. Ghar par ek baar poora demo chala kar dekh lein:
+   passenger booking -> driver accept -> OTP -> ride -> complete.
+3. Laptop ko MOBILE HOTSPOT se internet dekar bhi ek baar test karein.
+   (Viva wali jagah ka Wi-Fi block ho sakta hai. Backend ko internet
+   chahiye: database MongoDB Atlas, maps aur routes internet se aate hain.)
+4. Agar hotspot par "MongoDB" ka error aaye: MongoDB Atlas website ->
+   Network Access -> "Allow access from anywhere" (0.0.0.0/0) add karein.
+
+-----------------------------------------------------
+B. VIVA WALE DIN - APP CHALANA
+-----------------------------------------------------
+1. Laptop on karein, internet (Wi-Fi ya hotspot) connect karein.
+2. Android Studio kholein -> Device Manager -> emulator (driver) Start
+   karein. Poora khulne tak 1-2 minute rukein.
+3. Phone ko USB cable se laptop se lagayein. Phone par
+   "Allow USB debugging?" aaye to "Allow" dabayein.
+4. Desktop par "Start Mehfooz Ride" par double-click karein.
+5. 3 kaali windows khulengi: STARTER, BACKEND, METRO.
+   TEENO KO KHULA REHNE DEIN (minimize kar sakti hain, band nahi).
+6. BACKEND window mein "MongoDB Connected" likha aana chahiye.
+7. 1-2 minute mein app khud phone aur emulator par khul jayegi.
+8. Phone = Passenger (ayesha@demo.com / password123)
+   Emulator = Driver  (fatima@demo.com / password123)
+   Admin = +923009999001 / admin123
+
+-----------------------------------------------------
+C. KOI ERROR AAYE TO - KYA KAREIN
+-----------------------------------------------------
+
+PROBLEM 1: "Login Failed - Server error. Is backend running?"
+   -> Desktop par "Fix Connection" par double-click karein.
+   -> Uske baad dobara login karein.
+   Agar "Fix Connection" likhe "Backend BAND hai":
+   -> "Start Mehfooz Ride" chalayein.
+
+PROBLEM 2: Phone par "Development servers / npx expo start" wali
+           kaali screen aa gayi
+   -> "Fix Connection" par double-click karein (app khud khul jayegi).
+   -> Ya us screen ke "http://" dabbe mein likhein:
+         http://localhost:8081
+      aur "Connect" dabayein.
+
+PROBLEM 3: "Fix Connection" likhe "Koi phone ya emulator nahi mila"
+   -> Cable nikaal kar dobara lagayein, phone par "Allow" dabayein.
+   -> Phone ka notification kholein -> USB option ->
+      "File transfer" select karein.
+   -> Emulator band ho gaya ho to Android Studio se dobara Start.
+   -> Phir "Fix Connection" dobara chalayein.
+
+PROBLEM 4: BACKEND window mein "EADDRINUSE 5000" likha
+   -> Matlab backend pehle se chal raha hai. Is window ko band
+      kar dein, koi masla nahi. "Fix Connection" chalayein.
+
+PROBLEM 5: BACKEND window mein MongoDB / network error
+   -> Internet check karein (hotspot try karein).
+   -> BACKEND window band karein, "Start Mehfooz Ride" dobara chalayein.
+
+PROBLEM 6: App khuli hai magar atak gayi / safed screen
+   -> METRO window par click karke keyboard se  r  dabayein (reload).
+   -> Ya phone par app band karke "Fix Connection" chalayein.
+
+PROBLEM 7: Map nahi dikh raha / route nahi ban raha
+   -> Ye internet ka masla hai. Laptop ka internet check karein.
+
+-----------------------------------------------------
+D. AAKHRI RASTA (sab kuch band karke naye sire se)
+-----------------------------------------------------
+1. Teeno kaali windows band karein.
+2. Phone par app band karein (recent apps se swipe).
+3. Cable nikaal kar dobara lagayein.
+4. "Start Mehfooz Ride" chalayein aur 2 minute rukein.
+
+-----------------------------------------------------
+YAAD RAKHEIN
+-----------------------------------------------------
+- Phone aur laptop USB cable se jude rehne chahiye.
+- STARTER, BACKEND, METRO - teeno windows khuli rahein.
+- 90% masle "Fix Connection" se theek ho jate hain.
