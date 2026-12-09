@@ -21,17 +21,16 @@ Write-Host "Mehfooz Ride starter" -ForegroundColor Magenta
 $problems = @()
 if (-not (Get-Command node -ErrorAction SilentlyContinue)) { $problems += "Node.js installed nahi hai. https://nodejs.org se LTS version install karein." }
 if (-not (Test-Path $adb)) { $problems += "Android Studio / Android SDK nahi mila ($adb). Android Studio install karein." }
-if (-not (Test-Path "$rootackend.env")) { $problems += "backend.env file missing hai (database ka password isi mein hai). Purane laptop se copy karein." }
-if (-not (Test-Path "$root.env")) { $problems += "Project folder mein .env file missing hai. Purane laptop se copy karein." }
+if (-not (Test-Path (Join-Path $root 'backend\.env'))) { $problems += "backend\.env file missing hai (database ka password isi mein hai). Purane laptop se copy karein." }
+if (-not (Test-Path (Join-Path $root '.env'))) { $problems += "Project folder mein .env file missing hai. Purane laptop se copy karein." }
 if ($problems.Count) {
   Write-Host ""; Write-Host "Pehle ye theek karein:" -ForegroundColor Red
   $problems | ForEach-Object { Write-Host "  - $_" -ForegroundColor Yellow }
   Read-Host "Enter dabayein"; exit 1
 }
 # first run on a new laptop: install packages
-foreach ($dir in @($root, "$rootackend")) {
-  if (-not (Test-Path "$dir
-ode_modules")) {
+foreach ($dir in @($root, (Join-Path $root 'backend'))) {
+  if (-not (Test-Path (Join-Path $dir 'node_modules'))) {
     Write-Host "[..] Pehli baar: packages install ho rahe hain in $dir (internet chahiye, kuch minute lagenge)" -ForegroundColor Cyan
     Push-Location $dir; npm install; Pop-Location
   }
