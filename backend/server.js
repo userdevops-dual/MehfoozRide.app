@@ -8,6 +8,9 @@ const connectDB  = require('./config/db');
 const initSocket = require('./socket/socket');
 
 dotenv.config();
+// Prefer IPv4 for outgoing requests: on networks with broken IPv6 the map services
+// (Nominatim, tiles) otherwise time out even though they work over IPv4.
+require('dns').setDefaultResultOrder('ipv4first');
 const { securityHeaders, sanitizeInput, rateLimit, hideServerErrors, corsOptions, originAllowed, isProd } = require('./middleware/security');
 const weakSecret = (s) => !s || s.length < 32 || /your_super_secret|change_me|secret123/i.test(s);
 if (process.env.JWT_SECRET && weakSecret(process.env.JWT_SECRET)) {
@@ -28,6 +31,7 @@ app.use(cors(corsOptions));                      // browsers only from CORS_ORIG
 app.use(express.json({ limit: '100kb' }));       // CNIC photos use multipart, not JSON
 app.use(sanitizeInput);
 app.use(hideServerErrors);
+app.use('/map', require('./routes/mapRoutes'));  // Leaflet + map tiles for the in-app map (own rate limit)
 app.use('/api', rateLimit({ name: 'api', windowMs: 60 * 1000, max: 300 }));   // general ceiling per IP
 
 // ── Routes ────────────────────────────────────────────────────────────────────

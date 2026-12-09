@@ -11,7 +11,15 @@ import {
   ActivityIndicator, TextInput, Keyboard,
 } from 'react-native';
 import { rideAPI, geoAPI } from '../../services/api';
-import { getCurrentLocation, openLocationSettings, LocationError, LOW_ACCURACY_METERS } from '../../services/location';
+import { getCurrentLocation, watchLocation, openLocationSettings, LocationError, LOW_ACCURACY_METERS } from '../../services/location';
+
+// Straight-line distance in metres between two { latitude, longitude } points
+const metersBetween = (a, b) => {
+  const R = 6371000, toRad = (d) => (d * Math.PI) / 180;
+  const dLat = toRad(b.latitude - a.latitude), dLng = toRad(b.longitude - a.longitude);
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(a.latitude)) * Math.cos(toRad(b.latitude)) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+};
 import OSMMap from '../../components/OSMMap';
 import { PrimaryBtn } from '../../components/UI';
 import { C } from '../../utils/theme';
@@ -66,28 +74,65 @@ export default function BookingScreen({ navigation }) {
 
   const estimateSeq = useRef(0);
 
-  // ── 1. Current location → pickup ──────────────────────────────────────────
+  // ── 1. Current location → pickup (live, like ride-hailing apps) ───────────
+  // A first fix fills the pickup quickly; a GPS watch then keeps refining it while
+  // the passenger is on this screen. The GPS pickup follows the phone until she
+  // picks a place herself or chooses a destination (then the pickup stays put).
+  const [recenter, setRecenter] = useState(0);
+  const dropoffRef = useRef(null);
+  useEffect(() => { dropoffRef.current = dropoff; }, [dropoff]);
+
+  const gpsPickup = (c) => ({ name: 'Current location', address: 'Finding address…', latitude: c.latitude, longitude: c.longitude, accuracy: c.accuracy, gps: true });
+
+  const applyFix = useCallback((c) => {
+    setMyLoc(c);
+    setLocState({ loading: false, error: null });
+    setPickup(prev => {
+      if (!prev) return gpsPickup(c);
+      if (!prev.gps || dropoffRef.current) return prev;          // passenger's own choice / destination set
+      const moved  = metersBetween(prev, c);
+      const better = c.accuracy && prev.accuracy && c.accuracy < prev.accuracy * 0.6;
+      if (moved < 20 && !better) return prev;                     // ignore GPS jitter
+      return { ...prev, latitude: c.latitude, longitude: c.longitude, accuracy: c.accuracy };
+    });
+  }, []);
+
   const locate = useCallback(async () => {
     setLocState({ loading: true, error: null });
     const res = await getCurrentLocation();
     if (res.error) { setLocState({ loading: false, error: res.error }); return; }
-    setMyLoc(res.coords);
-    setLocState({ loading: false, error: null });
-    // Only fill the pickup automatically if the passenger hasn't chosen one
-    setPickup(prev => prev || { name: 'Current location', address: 'Finding address…', latitude: res.coords.latitude, longitude: res.coords.longitude, gps: true });
-    try {
-      const { place } = await geoAPI.reverse(res.coords);
-      setPickup(prev => (prev?.gps ? { ...prev, name: place.name, address: place.address } : prev));
-    } catch {
-      setPickup(prev => (prev?.gps ? { ...prev, address: `${res.coords.latitude.toFixed(5)}, ${res.coords.longitude.toFixed(5)}` } : prev));
-    }
-  }, []);
+    applyFix(res.coords);
+  }, [applyFix]);
 
-  useEffect(() => { locate(); }, [locate]);
+  useEffect(() => {
+    locate();
+    const stop = watchLocation(({ coords }) => { if (coords) applyFix(coords); }, { distanceFilter: 5 });
+    return stop;
+  }, [locate, applyFix]);
+
+  // Address for the GPS pickup — looked up again only after it moves ~40 m
+  const geocodedAt = useRef(null);
+  useEffect(() => {
+    if (!pickup?.gps) return;
+    if (geocodedAt.current && metersBetween(geocodedAt.current, pickup) < 40 && pickup.address !== 'Finding address…') return;
+    const point = { latitude: pickup.latitude, longitude: pickup.longitude };
+    const t = setTimeout(async () => {
+      geocodedAt.current = point;
+      try {
+        const { place } = await geoAPI.reverse(point);
+        setPickup(prev => (prev?.gps ? { ...prev, name: place.name, address: place.address } : prev));
+      } catch {
+        setPickup(prev => (prev?.gps ? { ...prev, address: `${point.latitude.toFixed(5)}, ${point.longitude.toFixed(5)}` } : prev));
+      }
+    }, 800);
+    return () => clearTimeout(t);
+  }, [pickup?.gps, pickup?.latitude, pickup?.longitude]);
 
   const useCurrentLocationAsPickup = async () => {
     setEditing(null);
-    setPickup(null);
+    geocodedAt.current = null;
+    setPickup(myLoc ? gpsPickup(myLoc) : null);
+    setRecenter(n => n + 1);
     await locate();
   };
 
@@ -199,7 +244,7 @@ export default function BookingScreen({ navigation }) {
       .map(r => ({ id: r.index, coordinates: r.coordinates, color: ROUTE_COLORS.other, weight: 5, opacity: 0.7 })),
     ...(route ? [{ id: route.index, coordinates: route.coordinates, color: ROUTE_COLORS.selected, weight: 6, dashed: estimate.source === 'straight_line' }] : []),
   ];
-  const fitKey = `${pickup?.latitude},${pickup?.longitude}|${dropoff?.latitude},${dropoff?.longitude}|${estimate.routes.length}`;
+  const fitKey = `${pickup?.latitude},${pickup?.longitude}|${dropoff?.latitude},${dropoff?.longitude}|${estimate.routes.length}|${recenter}`;
 
   // ── Render ────────────────────────────────────────────────────────────────
   const PointRow = ({ field, point, dot, placeholder }) => (
@@ -307,6 +352,11 @@ export default function BookingScreen({ navigation }) {
               if (i >= 0) setSelectedRoute(i);
             }}
           />
+          {/* Locate me: pickup back to the live GPS position and centre the map on it */}
+          <TouchableOpacity onPress={useCurrentLocationAsPickup} style={styles.locateBtn}
+            accessibilityRole="button" accessibilityLabel="Use my current location as pickup">
+            {locState.loading ? <ActivityIndicator size="small" color={C.rose} /> : <Text style={{ fontSize: 20 }}>📍</Text>}
+          </TouchableOpacity>
           {(pickOnMap || resolving) && (
             <View style={styles.mapBanner}>
               <Text style={styles.mapBannerText}>
@@ -491,6 +541,7 @@ const styles = StyleSheet.create({
 
   mapContainer:     { marginHorizontal: 14, borderRadius: 18, overflow: 'hidden', borderWidth: 1, borderColor: C.border },
   map:              { height: 260 },
+  locateBtn:        { position: 'absolute', right: 12, bottom: 12, width: 46, height: 46, borderRadius: 23, backgroundColor: '#fff', alignItems: 'center', justifyContent: 'center', elevation: 4, shadowColor: '#000', shadowOpacity: 0.2, shadowRadius: 4, shadowOffset: { width: 0, height: 2 } },
   mapBanner:        { position: 'absolute', top: 10, left: 10, right: 10, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', backgroundColor: 'rgba(92,20,72,0.92)', borderRadius: 12, paddingHorizontal: 12, paddingVertical: 9 },
   mapBannerText:    { color: '#fff', fontWeight: '700', fontSize: 12, flex: 1 },
   mapBannerCancel:  { color: '#FFD3E2', fontWeight: '800', fontSize: 12, marginLeft: 10 },

@@ -21,8 +21,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { View, StyleSheet } from 'react-native';
 import { WebView } from 'react-native-webview';
+import { BACKEND_URL } from '../services/api';
 
-const LEAFLET = 'https://unpkg.com/leaflet@1.9.4/dist';
+// Leaflet and the map tiles come from our own backend (routes/mapRoutes.js), so the
+// map works on any network that can reach the backend — no CDN or tile server needed
+// on the phone. The backend fetches OpenStreetMap tiles and caches them.
+const LEAFLET  = `${BACKEND_URL}/map/leaflet`;
+const TILES    = `${BACKEND_URL}/map/tiles/{z}/{x}/{y}.png`;
 
 const buildHtml = (interactive) => `<!DOCTYPE html>
 <html>
@@ -57,7 +62,7 @@ const buildHtml = (interactive) => `<!DOCTYPE html>
         scrollWheelZoom: interactive, boxZoom: interactive, keyboard: interactive,
       }).setView([31.5204, 74.3587], 13);
 
-      L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      L.tileLayer('${TILES}', {
         maxZoom: 19,
         attribution: '&copy; OpenStreetMap contributors',
       }).addTo(map);
@@ -124,8 +129,8 @@ export default function OSMMap({
 
   // Built once per `interactive` value — data updates are injected, not reloaded
   const source = useMemo(
-    // baseUrl gives tile requests a Referer, as the OpenStreetMap tile policy asks
-    () => ({ html: buildHtml(interactive), baseUrl: 'https://mehfoozride.local/' }),
+    // Page origin = the backend, so Leaflet and tiles load same-origin
+    () => ({ html: buildHtml(interactive), baseUrl: `${BACKEND_URL}/` }),
     [interactive]
   );
 
