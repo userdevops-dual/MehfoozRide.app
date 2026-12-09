@@ -154,7 +154,7 @@ const east = ([lng, lat], m) => [lng + m / (111320 * Math.cos(lat * Math.PI / 18
   console.log("\nScenario I — significant deviation");
   for (let i = 0; i < 3; i++) await send(east(mid, 700 + i * 100));
   const dev = await waitFor(pax, "ride:route-deviation", p => p.status === "deviated", 4000);
-  check("'Unusual route detected' sent to the passenger", !!dev && /Unusual route detected/.test(dev.message), JSON.stringify(dev));
+  check("'Route deviation detected' sent to the passenger", !!dev && /different route than the planned route/.test(dev.message), JSON.stringify(dev));
   check("alert reports how far off-route", dev?.offRouteM > 250);
   await send(east(mid, 1000));
   check("alert is sent once, not on every reading", count(pax, "ride:route-deviation", p => p.status === "deviated") === 1);

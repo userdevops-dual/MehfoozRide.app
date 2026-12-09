@@ -7,6 +7,7 @@ import { View, Text, TouchableOpacity, TextInput, ScrollView, StyleSheet, Alert,
 import LinearGradient from 'react-native-linear-gradient';
 import { rideAPI } from '../../services/api';
 import { onEvent } from '../../services/socket';
+import ComplaintForm from '../../components/ComplaintForm';
 import { C, GRAD } from '../../utils/theme';
 
 const StarRow = ({ rating, setRating, size = 28 }) => (
@@ -67,12 +68,10 @@ export default function RideCompleteScreen({ navigation, route }) {
 
   const submit = async () => {
     if (!stars) { Alert.alert('Rate your ride', 'Tap the stars to give an overall rating.'); return; }
-    if (complaint && !complaintType) { Alert.alert('Complaint', 'Please choose what the complaint is about.'); return; }
-    setSending(true);
+      setSending(true);
     try {
       const res = await rideAPI.rate(ride._id, {
         stars, categoryRatings: cats, tags, comment,
-        hasComplaint: complaint, complaintType, complaintDetails: details,
       });
       setRated(res.rating);
     } catch (e) {
@@ -107,11 +106,27 @@ export default function RideCompleteScreen({ navigation, route }) {
     <View style={styles.screen}>
       <LinearGradient colors={GRAD.primary} style={styles.header}>
         <Text style={{ fontSize: 44 }}>🏁</Text>
-        <Text style={styles.title}>You've arrived safely</Text>
-        <Text style={styles.sub}>{ride.dropoffLocation?.address}</Text>
+        <Text style={styles.title}>Your Ride Has Been Completed</Text>
+        <Text style={styles.sub}>You've arrived safely 🌸</Text>
       </LinearGradient>
 
       <ScrollView contentContainerStyle={{ padding: 16, gap: 14 }}>
+        {/* Trip summary */}
+        <View style={styles.card}>
+          <Text style={styles.label}>YOUR TRIP</Text>
+          <Text style={styles.small}>🟢 Pickup</Text>
+          <Text style={styles.place}>{ride.pickupLocation?.address}</Text>
+          <Text style={[styles.small, { marginTop: 8 }]}>🏁 Destination</Text>
+          <Text style={styles.place}>{ride.dropoffLocation?.address}</Text>
+          {ride.originalDropoffLocation?.address && ride.originalDropoffLocation.address !== ride.dropoffLocation?.address && (
+            <Text style={styles.small}>Changed to a safe drop-off during the ride (booked: {ride.originalDropoffLocation.address})</Text>
+          )}
+          <View style={styles.divider} />
+          <Row k="Distance travelled" v={`${km} km`} />
+          <Row k="Ride duration" v={`${ride.durationMinutes || 0} min`} />
+          {!!ride.completedAt && <Row k="Completed" v={new Date(ride.completedAt).toLocaleString()} />}
+        </View>
+
         {/* Amount payable + payment status */}
         <View style={styles.card}>
           <Text style={styles.label}>AMOUNT PAYABLE</Text>
@@ -126,14 +141,21 @@ export default function RideCompleteScreen({ navigation, route }) {
           {!!adjust && <Row k="Ride type / minimum fare" v={`${adjust > 0 ? '+' : '−'} Rs ${Math.abs(adjust)}`} />}
           {!!b.discount && <Row k="Pooled ride discount" v={`− Rs ${b.discount}`} color={C.success} />}
           <Row k="Total" v={`Rs ${s.payable ?? ride.farePerPassenger}`} bold />
+          <View style={styles.divider} />
+          <Text style={styles.label}>PAYMENT METHOD</Text>
+          <Text style={styles.small}>💵 Cash to your driver. Online payment is not available in this version of the app, so nothing is charged to a card or wallet.</Text>
+          <Text style={[styles.small, { marginTop: 4 }]}>
+            {s.status === 'collected' ? `Your driver confirmed she received Rs ${s.payable}.` : s.status === 'disputed' ? 'Your driver reported this fare as not paid. Contact support if you paid.' : 'Waiting for your driver to confirm she received the cash.'}
+          </Text>
         </View>
 
         <View style={styles.card}>
           <Text style={styles.label}>YOUR DRIVER</Text>
           <Text style={styles.driverName}>👩 {driver.name}</Text>
           <Text style={styles.small}>
-            {[driver.driverDetails?.vehicleMake, driver.driverDetails?.vehicleModel].filter(Boolean).join(' ')} · {driver.driverDetails?.licensePlate}
+            {[driver.driverDetails?.vehicleColor, driver.driverDetails?.vehicleMake, driver.driverDetails?.vehicleModel].filter(Boolean).join(' ')} · {driver.driverDetails?.licensePlate}
           </Text>
+          <Text style={styles.small}>⭐ {driver.totalRatings ? `${Number(driver.averageRating).toFixed(1)} (${driver.totalRatings} ratings)` : 'New driver'}</Text>
         </View>
 
         {/* Rating */}
@@ -143,6 +165,7 @@ export default function RideCompleteScreen({ navigation, route }) {
             <Text style={styles.driverName}>Thanks for your feedback</Text>
             <Text style={{ fontSize: 22, color: '#F4C430', marginTop: 4 }}>{'★'.repeat(rated.stars)}<Text style={{ color: '#DDD' }}>{'★'.repeat(5 - rated.stars)}</Text></Text>
             {rated.hasComplaint && <Text style={[styles.small, { marginTop: 6 }]}>Your complaint was sent to the safety team.</Text>}
+            {!!rated.comment && <Text style={[styles.small, { marginTop: 4, fontStyle: 'italic' }]}>“{rated.comment}”</Text>}
           </View>
         ) : (
           <View style={styles.card}>
@@ -162,25 +185,18 @@ export default function RideCompleteScreen({ navigation, route }) {
             <Text style={styles.section}>Anything wrong?</Text>
             <View style={styles.tags}>{TAGS.bad.map(([k, l]) => <Tag key={k} bad on={tags.includes(k)} label={l} onPress={() => toggleTag(k)} />)}</View>
 
+            <Text style={styles.section}>Feedback / comments</Text>
             <TextInput value={comment} onChangeText={setComment} placeholder="Tell us more (optional)" placeholderTextColor={C.muted}
               multiline maxLength={500} style={styles.input} />
-
-            <TouchableOpacity onPress={() => setComplaint(x => !x)} style={styles.complaintToggle}>
-              <Text style={{ color: complaint ? C.danger : C.muted, fontWeight: '700' }}>{complaint ? '☑' : '☐'} Report a safety problem</Text>
-            </TouchableOpacity>
-            {complaint && (
-              <>
-                <View style={styles.tags}>{COMPLAINT_TYPES.map(([k, l]) => <Tag key={k} bad on={complaintType === k} label={l} onPress={() => setComplaintType(k)} />)}</View>
-                <TextInput value={details} onChangeText={setDetails} placeholder="What happened? (sent to the safety team)" placeholderTextColor={C.muted}
-                  multiline maxLength={1000} style={styles.input} />
-              </>
-            )}
 
             <TouchableOpacity onPress={submit} disabled={sending} style={styles.submit}>
               {sending ? <ActivityIndicator color="#fff" /> : <Text style={styles.submitText}>Submit rating</Text>}
             </TouchableOpacity>
           </View>
         )}
+
+        {/* Complaint — separate from the rating */}
+        <ComplaintForm rideId={ride._id} compact />
 
         <TouchableOpacity onPress={() => navigation.reset({ index: 0, routes: [{ name: 'PassengerHome' }] })} style={styles.home}>
           <Text style={{ color: C.rose, fontWeight: '800' }}>{rated ? 'Back to home' : 'Skip for now'}</Text>
@@ -204,6 +220,7 @@ const Tag = ({ label, on, bad, onPress }) => (
 );
 
 const styles = StyleSheet.create({
+  place:      { fontSize: 13, fontWeight: '700', color: C.text, marginTop: 2 },
   screen:     { flex: 1, backgroundColor: C.bg },
   header:     { alignItems: 'center', paddingTop: 50, paddingBottom: 22, paddingHorizontal: 20 },
   title:      { color: '#fff', fontSize: 22, fontWeight: '900', marginTop: 4 },

@@ -82,6 +82,14 @@ export const rideAPI = {
   removeSafePoint:  (rideId, pointId) => api.delete(`/rides/${rideId}/safe-points/${pointId}`).then(r => r.data),
   requestSafePoint: (rideId, pointId) => api.post(`/rides/${rideId}/safe-points/${pointId}/request`, null, { timeout: 30000 }).then(r => r.data),
   ackSafePoint:     (rideId)          => api.put(`/rides/${rideId}/safe-point-ack`).then(r => r.data),
+  cancelSafePointRequest: (rideId)  => api.delete(`/rides/${rideId}/safe-point-request`).then(r => r.data),
+  // Route deviation alert answer: 'trust' | 'review' | 'report' | 'sos' (monitoring continues)
+  respondToDeviation: (rideId, response, details) => api.post(`/rides/${rideId}/route-deviation/response`, { response, details }).then(r => r.data),
+  // Complaints about the driver — separate from rating
+  complain:   (rideId, data) => api.post(`/rides/${rideId}/complaints`, data).then(r => r.data),
+  complaints: (rideId)       => api.get(`/rides/${rideId}/complaints`).then(r => r.data),
+  // Driver: road route + turn-by-turn steps to pickup (before trip) or destination (on trip)
+  navigation: (rideId, here) => api.get(`/rides/${rideId}/navigation`, { params: here ? { lat: here.latitude, lng: here.longitude } : {}, timeout: 30000 }).then(r => r.data),
   guardianSms:      (rideId, event, results) => api.post(`/rides/${rideId}/guardian-sms`, { event, results }).then(r => r.data),
   getById:   (rideId)     => api.get(`/rides/${rideId}`).then(r => r.data),
   // { as?: 'passenger', status?: 'completed'|'cancelled'|'active', page?, limit? }

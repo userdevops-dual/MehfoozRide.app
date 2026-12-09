@@ -48,6 +48,15 @@ const pickupEta = async (ride, coordinates) => {
   };
 };
 
+// Distance (m) at which the passenger was last alerted, per ride, while the car
+// stays off route. If it keeps going much further she is alerted again — her
+// "I trust this route" answer never switches monitoring off.
+const lastAlertM = new Map();
+const realertDue = (id, offM) => {
+  const last = lastAlertM.get(id);
+  return last != null && offM >= Math.max(last * 2, last + 500);
+};
+
 // Drivers who lost their connection: userId → timer that sets them offline
 const OFFLINE_GRACE_SECONDS = 60;
 const pendingOffline = new Map();
@@ -124,12 +133,12 @@ const initSocket = (io) => {
           }
 
           // ── On trip: progress + unusual-route detection against the chosen route ──
-          const { progress, event } = routeMonitor.check(ride, coordinates, Number(accuracy) || undefined);
+          const { progress, event, deviating } = routeMonitor.check(ride, coordinates, Number(accuracy) || undefined);
           const update = {
             $push: { routeCoordinates: { coordinates, timestamp: now } },   // recorded track — used for the final fare
             $set:  { lastProgress: { ...progress, at: now } },
           };
-          let active = ride.routeDeviationActive;
+          let active = deviating;
 
           if (event === 'deviated') {
             active = true;
@@ -155,15 +164,21 @@ const initSocket = (io) => {
             progress, routeDeviationActive: active,
           });
 
-          if (event === 'deviated') {
+          const rid = String(ride._id);
+          if (event === 'deviated' || (active && event !== 'back_on_route' && realertDue(rid, progress.offRouteM))) {
+            const again = event !== 'deviated';
+            lastAlertM.set(rid, progress.offRouteM);
             const alert = {
+              again,
               rideId: ride._id, status: 'deviated', coordinates, offRouteM: progress.offRouteM,
-              message: `⚠️ Unusual route detected — the driver is about ${progress.offRouteM} m off your chosen route. Tap SOS if you feel unsafe.`,
+              message: again
+                ? `⚠️ The driver is now about ${progress.offRouteM} m away from the planned route — further than before.`
+                : `⚠️ The driver appears to be travelling on a different route than the planned route (about ${progress.offRouteM} m off).`,
             };
             io.to(passengerRoom).emit('ride:route-deviation', alert);
             io.to('admins').emit('admin:route-deviation', { ...alert, passengerName: ride.passenger.name });
             // Guardians are told once per trip, on the first deviation (with the live link)
-            if (!ride.routeDeviated) {
+            if (!again && !ride.routeDeviated) {
               rideShare.notifyGuardians(ride._id, 'route_deviation').then(results => {
                 if (!results.length) return;
                 const sent = results.filter(x => x.status === 'sent').length;
@@ -176,6 +191,7 @@ const initSocket = (io) => {
               });
             }
           } else if (event === 'back_on_route') {
+            lastAlertM.delete(rid);
             io.to(passengerRoom).emit('ride:route-deviation', {
               rideId: ride._id, status: 'back_on_route', coordinates,
               message: '✅ The driver is back on your chosen route.',
@@ -190,71 +206,11 @@ const initSocket = (io) => {
     // (services/matching.js), and passengers are told about an accepted ride by
     // the accept endpoint — neither depends on a message from another app.
 
-    // ── DRIVER ARRIVED ──────────────────────────────────────────────────────
-    socket.on('ride:driver-arrived', async ({ rideId } = {}) => {
-      try {
-        const ride = await Ride.findById(rideId).select('passenger driver status');
-        if (!ride || !sameId(ride.driver, userId) || ride.status !== 'arrived') return;
-
-        io.to(ride.passenger.toString()).emit('ride:driver-at-pickup', {
-          message: 'Your driver has arrived! Please come out 🌸',
-        });
-      } catch (err) {
-        console.error('Driver arrived socket error:', err.message);
-      }
-    });
-
-    // ── OTP VERIFIED (REST verify succeeded) — ride starts + guardian notification
-    socket.on('ride:otp-verified', async ({ rideId } = {}) => {
-      try {
-        const ride = await Ride.findById(rideId)
-          .populate('passenger', 'name guardianContacts')
-          .populate('driver', 'name phone driverDetails');
-        if (!ride || !sameId(ride.driver?._id, userId) || ride.status !== 'in_progress') return;
-
-        const passengerRoom = ride.passenger._id.toString();
-        io.to(passengerRoom).emit('ride:started', {
-          rideId,
-          message: 'Your ride has started! Enjoy the journey 🚗',
-          startTime: ride.startedAt,
-        });
-
-        // Guardians are notified by the REST verify-otp endpoint (services/rideShare.js);
-        // here the passenger just sees what actually happened.
-        const latest = (await Ride.findById(rideId).select('guardianNotifications').lean())?.guardianNotifications?.filter(n => n.event === 'ride_started').pop();
-        const notified = latest?.contacts || [];
-        if (notified.length > 0) {
-          io.to(passengerRoom).emit('guardian:notified', {
-            event:   'ride_started',
-            message: notified.some(c => c.status === 'sent')
-              ? `🛡️ ${notified.filter(c => c.status === 'sent').length} guardian(s) were sent your live trip link.`
-              : `🛡️ Demo mode: the guardian message was logged, not sent. Tap "Share trip" to send your live link yourself.`,
-            contacts: notified.map(c => ({ name: c.name, status: c.status })),
-          });
-        }
-      } catch (err) {
-        console.error('OTP verified socket error:', err.message);
-      }
-    });
-
-    // ── RIDE COMPLETE (REST complete succeeded) + guardian notification ─────
-    socket.on('ride:completed', async ({ rideId } = {}) => {
-      try {
-        const ride = await Ride.findById(rideId)
-          .populate('passenger', 'name guardianContacts');
-        if (!ride || !sameId(ride.driver, userId) || ride.status !== 'completed') return;
-
-        io.to(ride.passenger._id.toString()).emit('ride:finished', {
-          rideId,
-          fare:             ride.actualFare,
-          farePerPassenger: ride.farePerPassenger,
-          durationMinutes:  ride.durationMinutes,
-          message: 'You have arrived safely! 🌸 Please rate your driver.',
-        });
-      } catch (err) {
-        console.error('Ride completed socket error:', err.message);
-      }
-    });
+    // Arrived / ride started / ride completed / wrong-OTP alerts are sent to the
+    // passenger by the REST endpoints themselves (controllers/rideController.js),
+    // so her screen updates even if the driver's app loses its socket connection.
+    // The driver app still emits 'ride:driver-arrived', 'ride:otp-verified',
+    // 'ride:completed' and 'ride:otp-failed' — they are intentionally ignored.
 
     // ── SOS EMERGENCY + guardian + admin ───────────────────────────────────
     socket.on('sos:activated', async ({ rideId, coordinates, accuracy } = {}) => {
@@ -272,33 +228,6 @@ const initSocket = (io) => {
         console.error('SOS socket error:', err.message);
       }
     });
-    // ── OTP FAILURE ALERT (fake ride detection) ────────────────────────────
-    // The failure count is read from the database, not taken from the client.
-    socket.on('ride:otp-failed', async ({ rideId } = {}) => {
-      try {
-        const ride = await Ride.findById(rideId).select('passenger driver status otpFailureCount');
-        if (!ride || !sameId(ride.driver, userId)) return;
-
-        const failureCount  = ride.otpFailureCount || 0;
-        const passengerRoom = ride.passenger.toString();
-
-        if (failureCount >= 2 || ride.status === 'cancelled') {
-          io.to(passengerRoom).emit('ride:otp-warning', {
-            message: `⚠️ Driver has entered the wrong OTP ${failureCount} time(s). If you feel unsafe, use SOS.`,
-            failureCount,
-          });
-        }
-        if (ride.status === 'cancelled') {
-          io.to(passengerRoom).emit('ride:fake-ride-alert', {
-            message: '🚨 Ride cancelled: Driver failed OTP verification 3 times. Incident reported to safety team.',
-          });
-          io.to('admins').emit('admin:fake-ride-alert', { rideId, failureCount, timestamp: new Date() });
-        }
-      } catch (err) {
-        console.error('OTP failure socket error:', err.message);
-      }
-    });
-
     // ── DRIVER ONLINE/OFFLINE ──────────────────────────────────────────────
     socket.on('driver:toggle-online', async ({ isOnline } = {}) => {
       try {

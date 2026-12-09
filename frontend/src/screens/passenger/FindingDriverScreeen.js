@@ -42,6 +42,7 @@ export default function FindingDriverScreen({navigation, route}) {
         finish(() => navigation.replace('DriverFound', {
           ride: { ...ride, ...(data.pool ? { farePerPassenger: data.pool.yourFare, poolPassengers: data.pool.passengers } : {}) },
           driver: data.driver,
+          toPickup: data.toPickup || null,
         }));
       }),
       // Another passenger joined (or left) the pool
@@ -59,25 +60,25 @@ export default function FindingDriverScreen({navigation, route}) {
       }),
     ];
 
-    // Safety net if the expiry message is missed (e.g. connection dropped):
-    // ask the server what happened to the ride.
-    const check = setTimeout(async () => {
+    // Safety net if a message is missed (e.g. connection dropped): ask the
+    // server what happened to the ride every few seconds.
+    const check = setInterval(async () => {
       if (done.current) return;
       try {
         const res = await rideAPI.getById(ride._id);
         const status = res.ride?.status;
         if (status === 'requested') return;
         if (status === 'cancelled') {
-          finish(() => Alert.alert('Ride Not Matched', 'No driver accepted your ride in time. Please try again.', [
+          finish(() => Alert.alert('Ride Not Matched', res.ride?.cancelReason || 'No driver accepted your ride in time. Please try again.', [
             {text: 'OK', onPress: () => navigation.replace('PassengerHome')},
           ]));
         } else if (res.ride?.driver) {
           finish(() => navigation.replace('DriverFound', { ride: { ...ride, ...res.ride, otp: ride.otp }, driver: res.ride.driver }));
         }
       } catch {}
-    }, Math.max(0, expiresAt - Date.now()) + 15000);
+    }, 5000);
 
-    return () => { clearInterval(interval); clearTimeout(check); subs.forEach(off => off && off()); };
+    return () => { clearInterval(interval); clearInterval(check); subs.forEach(off => off && off()); };
   }, []);
 
   const onCancelPress = () => {

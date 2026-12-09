@@ -3,9 +3,10 @@
 // After login/signup the user picks a mode (RoleSelect screen); on app restart
 // the last mode for that user is restored. Admins have no mode.
 import React, { createContext, useContext, useState, useEffect } from 'react';
+import { AppState } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { authAPI, setAuthToken } from '../services/api';
-import { connectSocket, disconnectSocket } from '../services/socket';
+import { connectSocket, disconnectSocket, ensureSocketConnected } from '../services/socket';
 
 const AuthContext = createContext(null);
 export const useAuth = () => useContext(AuthContext);
@@ -30,6 +31,12 @@ export const AuthProvider = ({ children }) => {
     setUser(newUser);
     connectSocket(newToken);
   };
+
+  // Back from the background → make sure live updates are flowing again
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', st => { if (st === 'active') ensureSocketConnected(); });
+    return () => sub.remove();
+  }, []);
 
   // Restore session on app open
   useEffect(() => {

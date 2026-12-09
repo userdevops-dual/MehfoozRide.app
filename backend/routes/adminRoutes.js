@@ -6,6 +6,7 @@ const { protect, authorize } = require('../middleware/auth');
 const User = require('../models/User');
 const Ride = require('../models/Ride');
 const Rating = require('../models/Rating');
+const Complaint = require('../models/Complaint');
 const EmergencySession = require('../models/EmergencySession');
 const storage = require('../services/storage');
 
@@ -241,15 +242,32 @@ router.get('/users/:id/doc/:kind', async (req, res) => {
 });
 
 // GET /api/admin/complaints?status=pending|reviewed|resolved|dismissed
+// Two sources, one list: complaints filed with a rating (models/Rating) and
+// stand-alone complaints / suspicious-route reports (models/Complaint).
+const STATUSES = ['pending', 'reviewed', 'resolved', 'dismissed'];
 router.get('/complaints', async (req, res) => {
   try {
-    const q = { hasComplaint: true };
-    if (['pending', 'reviewed', 'resolved', 'dismissed'].includes(req.query.status)) q.complaintStatus = req.query.status;
-    const complaints = await Rating.find(q)
-      .populate('ratedBy', 'name phone')
-      .populate('ratedUser', 'name phone averageRating totalRatings driverDetails.licensePlate driverDetails.vehicleMake driverDetails.vehicleModel')
-      .populate('ride', 'pickupLocation.address dropoffLocation.address completedAt routeDeviated sosActivated')
-      .sort({ createdAt: -1 }).limit(100).lean();
+    const status = STATUSES.includes(req.query.status) ? req.query.status : null;
+    const driverFields = 'name phone averageRating totalRatings driverDetails.licensePlate driverDetails.vehicleMake driverDetails.vehicleModel';
+    const rideFields = 'pickupLocation.address dropoffLocation.address completedAt routeDeviated sosActivated status';
+    const [withRating, standalone] = await Promise.all([
+      Rating.find({ hasComplaint: true, ...(status ? { complaintStatus: status } : {}) })
+        .populate('ratedBy', 'name phone').populate('ratedUser', driverFields).populate('ride', rideFields)
+        .sort({ createdAt: -1 }).limit(100).lean(),
+      Complaint.find(status ? { status } : {})
+        .populate('passenger', 'name phone').populate('driver', driverFields).populate('ride', rideFields)
+        .sort({ createdAt: -1 }).limit(100).lean(),
+    ]);
+    const complaints = [
+      ...withRating.map(c => ({ ...c, kind: 'rating' })),
+      // same field names as rating complaints so the admin screen shows both
+      ...standalone.map(c => ({
+        _id: c._id, kind: 'complaint', source: c.source, ride: c.ride,
+        ratedBy: c.passenger, ratedUser: c.driver, stars: null,
+        complaintType: c.category, complaintDetails: [c.description, c.feedback].filter(Boolean).join(' — Feedback: '),
+        complaintStatus: c.status, adminNotes: c.adminNotes, createdAt: c.createdAt,
+      })),
+    ].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)).slice(0, 150);
     res.json({ success: true, count: complaints.length, complaints });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 });
@@ -258,9 +276,11 @@ router.get('/complaints', async (req, res) => {
 router.put('/complaints/:id', async (req, res) => {
   try {
     const { status, adminNotes } = req.body || {};
-    if (!['reviewed', 'resolved', 'dismissed', 'pending'].includes(status)) return res.status(400).json({ success: false, message: 'Invalid status' });
+    if (!STATUSES.includes(status)) return res.status(400).json({ success: false, message: 'Invalid status' });
+    const notes = String(adminNotes || '').slice(0, 1000);
     const c = await Rating.findOneAndUpdate({ _id: req.params.id, hasComplaint: true },
-      { complaintStatus: status, adminNotes: String(adminNotes || '').slice(0, 1000) }, { new: true });
+      { complaintStatus: status, adminNotes: notes }, { new: true })
+      || await Complaint.findByIdAndUpdate(req.params.id, { status, adminNotes: notes }, { new: true });
     if (!c) return res.status(404).json({ success: false, message: 'Complaint not found' });
     res.json({ success: true, complaint: c });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }

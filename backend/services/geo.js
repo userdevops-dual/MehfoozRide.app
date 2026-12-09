@@ -217,6 +217,56 @@ exports.routes = async (from, to) => {
   });
 };
 
+// ── Turn-by-turn navigation for the driver ───────────────────────────────────
+// One road route with step instructions built from OSRM's maneuvers.
+const TURN = {
+  left: "Turn left", right: "Turn right", "slight left": "Keep slightly left", "slight right": "Keep slightly right",
+  "sharp left": "Turn sharp left", "sharp right": "Turn sharp right", straight: "Continue straight", uturn: "Make a U-turn",
+};
+const instructionOf = (st) => {
+  const m = st.maneuver || {};
+  const road = st.name ? ` onto ${st.name}` : "";
+  switch (m.type) {
+    case "depart":     return `Head out${st.name ? ` on ${st.name}` : ""}`;
+    case "arrive":     return "You have arrived";
+    case "roundabout":
+    case "rotary":     return `At the roundabout take exit ${m.exit || 1}${road}`;
+    case "merge":      return `Merge${road}`;
+    case "on ramp":    return `Take the ramp${road}`;
+    case "off ramp":   return `Take the exit${road}`;
+    case "fork":       return `At the fork keep ${(m.modifier || "").includes("left") ? "left" : "right"}${road}`;
+    case "end of road":return `At the end of the road ${(TURN[m.modifier] || "turn").toLowerCase()}${road}`;
+    case "continue":
+    case "new name":   return `Continue${road || " straight"}`;
+    default:           return `${TURN[m.modifier] || "Continue"}${road}`;
+  }
+};
+
+exports.navigate = async (from, to) => {
+  const coords = `${from.lng},${from.lat};${to.lng},${to.lat}`;
+  const params = new URLSearchParams({ alternatives: "false", overview: "full", geometries: "geojson", steps: "true" });
+  const key = `nav:${round(from.lat, 4)},${round(from.lng, 4)}>${round(to.lat, 4)},${round(to.lng, 4)}`;
+  return cached(key, async () => {
+    const data = await getJson(`${geo.routingUrl}/route/v1/driving/${coords}?${params}`);
+    const r = data.routes?.[0];
+    if (data.code !== "Ok" || !r) throw new GeoError("Route could not be calculated.", 422);
+    const steps = (r.legs?.[0]?.steps || [])
+      .filter(st => st.distance > 0 || st.maneuver?.type === "arrive")
+      .map(st => ({
+        instruction: instructionOf(st),
+        distanceM:   Math.round(st.distance),
+        durationMin: Math.round((st.duration / 60) * 10) / 10,
+        at:          st.maneuver?.location ? [round(st.maneuver.location[1]), round(st.maneuver.location[0])] : null,
+      }));
+    return {
+      distanceKm:  Math.round(r.distance / 100) / 10,
+      durationMin: Math.max(1, Math.round(r.duration / 60)),
+      coordinates: r.geometry.coordinates.map(([lng, lat]) => [round(lat), round(lng)]),
+      steps,
+    };
+  });
+};
+
 // ── Nearby safe places from OpenStreetMap (Overpass API) ───────────────────
 // police: police stations · hospital: hospitals/clinics · public: staffed,
 // busy public places (malls, markets, fuel stations, pharmacies)

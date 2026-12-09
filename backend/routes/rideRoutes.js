@@ -6,6 +6,7 @@ const {
   completeRide, cancelRide, submitRating,
   getMyRides, getRideById, activateSOS, getLiveFare,
   addSafePoint, removeSafePoint, requestSafePoint, acknowledgeSafePoint, confirmPayment, liveRide, recordGuardianSms,
+  cancelSafePointRequest, respondToDeviation, submitComplaint, getRideComplaints, driverNavigation,
 } = require('../controllers/rideController');
 const { protect } = require('../middleware/auth');
 
@@ -35,5 +36,10 @@ router.post('/:id/safe-points',                     addSafePoint);
 router.delete('/:id/safe-points/:pointId',          removeSafePoint);
 router.post('/:id/safe-points/:pointId/request',    requestSafePoint);
 router.put('/:id/safe-point-ack',                   acknowledgeSafePoint);
+router.delete('/:id/safe-point-request',              cancelSafePointRequest);
+router.post('/:id/route-deviation/response',          respondToDeviation);
+router.post('/:id/complaints',                        submitComplaint);
+router.get('/:id/complaints',                         getRideComplaints);
+router.get('/:id/navigation',                         driverNavigation);
 
 module.exports = router;

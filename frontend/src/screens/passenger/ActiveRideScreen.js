@@ -5,7 +5,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet,
-  Alert, Modal, ScrollView, Share, Image,
+  Alert, Modal, ScrollView, Share, Image, Linking, Vibration,
 } from 'react-native';
 import OSMMap from '../../components/OSMMap';
 import LinearGradient from 'react-native-linear-gradient';
@@ -13,13 +13,29 @@ import Geolocation from '@react-native-community/geolocation';
 import { rideAPI, fullUrl, authImage } from '../../services/api';
 import { sendSmsToContacts, reasonText } from '../../services/sms';
 import {
-  onEvent, onDriverLocation, onRouteDeviation, onRideStarted, onRideFinished, onRideCancelled,
+  onEvent, onDriverLocation, onRouteDeviation, onRideStarted, onRideFinished, onRideCancelled, onDriverArrived,
   onGuardianNotified, onOTPWarning, onFakeRideAlert, offEvent,
 } from '../../services/socket';
 import { useAuth } from '../../context/AuthContext';
 import { C, GRAD } from '../../utils/theme';
 
 const LIVE_FARE_REFRESH_MS = 20000;
+// Safety net for missed socket events (phone sleeping, network switch): the
+// ride's status is also read from the server every few seconds.
+const STATUS_POLL_MS = 6000;
+
+const STATUS_TEXT = {
+  accepted:    { title: '🚗 Your driver is on the way', color: '#2D7FF9' },
+  arrived:     { title: '📍 Your driver has arrived', color: '#8E44AD' },
+  in_progress: { title: '✅ Your Ride Has Started', color: '#27AE60' },
+};
+
+const DEVIATION_OPTIONS = [
+  { id: 'trust',  label: '👍 I Trust This Route',      hint: 'The change is fine. You will still be alerted if it happens again.', bg: '#27AE60' },
+  { id: 'review', label: '🔍 Wait / Review Route',     hint: 'Show me the planned route and where the car is.',                     bg: '#2D7FF9' },
+  { id: 'report', label: '🚩 Report Suspicious Route', hint: 'Sent to the safety team with the car\'s location.',                  bg: '#E67E22' },
+  { id: 'sos',    label: '🆘 SOS',                     hint: 'Emergency help now.',                                                 bg: '#E74C3C' },
+];
 
 export default function ActiveRideScreen({ navigation, route }) {
   const { ride, driver } = route?.params || {};
@@ -46,6 +62,14 @@ export default function ActiveRideScreen({ navigation, route }) {
   const [track,             setTrack]              = useState([]);     // driven path [[lat, lng], ...]
   const [plannedLine,       setPlannedLine]        = useState(
     (ride?.preferredRoute?.coordinates || []).map(([lng, lat]) => [lat, lng]));
+  const [rideStatus,        setRideStatus]         = useState(ride?.status || 'accepted');
+  const [driverInfo,        setDriverInfo]         = useState(driver || null);   // refreshed from the server
+  const [dropoff,           setDropoff]            = useState(ride?.dropoffLocation || null);
+  const [deviationAlert,    setDeviationAlert]     = useState(null);   // { message, offRouteM, again }
+  const [reviewing,         setReviewing]          = useState(false);  // map zoomed to planned vs actual
+  const [reviewKey,         setReviewKey]          = useState(0);
+  const [safeRequest,       setSafeRequest]        = useState(null);   // { name, acknowledged, fare }
+  const finishedRef = useRef(false);
 
   const { user } = useAuth();
   const startTime = useRef(null);
@@ -76,32 +100,56 @@ export default function ActiveRideScreen({ navigation, route }) {
     return () => clearInterval(t);
   }, [otpVerified]);
 
-  // ── Sync with server on open — the ride may have started while we were on another screen
-  useEffect(() => {
-    if (!ride?._id) return;
+  // ── Read the ride from the server: on open and every few seconds ──────────
+  const goComplete = (r) => {
+    if (finishedRef.current) return;
+    finishedRef.current = true;
+    navigation.replace('RideComplete', { ride: r, driver: r.driver || driverInfo, rideTime: (r.durationMinutes || 0) * 60 });
+  };
+  const goCancelled = (message) => {
+    if (finishedRef.current) return;
+    finishedRef.current = true;
+    Alert.alert('Ride Cancelled', message || 'This ride was cancelled.', [
+      { text: 'OK', onPress: () => navigation.replace('PassengerHome') },
+    ]);
+  };
+  const syncFromServer = (first = false) => {
+    if (!ride?._id || finishedRef.current) return;
     rideAPI.getById(ride._id).then(res => {
-      const status = res.ride?.status;
       const r = res.ride || {};
+      const status = r.status;
+      if (r.driver) setDriverInfo(d => ({ ...(d || {}), ...r.driver, verification: r.driverVerification || d?.verification }));
+      if (r.dropoffLocation) setDropoff(r.dropoffLocation);
       if (r.plannedRoute?.length > 1) setPlannedLine(r.plannedRoute.map(([lng, lat]) => [lat, lng]));
-      if (r.routeCoordinates?.length) setTrack(r.routeCoordinates.map(p => [p.coordinates[1], p.coordinates[0]]));
-      if (r.routeDeviationActive) setOffRoute({ offRouteM: r.lastProgress?.offRouteM });
-      if (r.lastProgress?.remainingKm != null) setProgress(r.lastProgress);
+      if (r.lastProgress?.remainingKm != null && status === 'in_progress') setProgress(p => p || r.lastProgress);
+      setOffRoute(r.routeDeviationActive ? { offRouteM: r.lastProgress?.offRouteM } : null);
       setSafePoints(r.safePoints || []);
+      const req = r.safePointRequest?.pointId && (r.safePoints || []).find(p => String(p._id) === String(r.safePointRequest.pointId));
+      setSafeRequest(req ? { name: req.name, acknowledged: !!r.safePointRequest.acknowledgedAt } : null);
       if (r.shareLink) setShareLink(r.shareLink);
-      setTripSmsDone((r.guardianNotifications || []).some(n => n.event === 'ride_started_device_sms'));
-      if (status === 'in_progress' && !startTime.current) {
-        startTime.current = res.ride.startedAt ? new Date(res.ride.startedAt).getTime() : Date.now();
-        setRideTime(Math.max(0, Math.round((Date.now() - startTime.current) / 1000)));
+      if (first) {
+        if (r.routeCoordinates?.length) setTrack(r.routeCoordinates.map(p => [p.coordinates[1], p.coordinates[0]]));
+        setTripSmsDone((r.guardianNotifications || []).some(n => n.event === 'ride_started_device_sms'));
+      }
+      if (status) setRideStatus(status);
+      if (status === 'in_progress') {
+        if (!startTime.current) {
+          startTime.current = r.startedAt ? new Date(r.startedAt).getTime() : Date.now();
+          setRideTime(Math.max(0, Math.round((Date.now() - startTime.current) / 1000)));
+        }
         setOtpVerified(true);
         setShowOtpModal(false);
       } else if (status === 'completed') {
-        navigation.replace('RideComplete', { ride: res.ride, driver, rideTime: (res.ride.durationMinutes || 0) * 60 });
+        goComplete(r);
       } else if (status === 'cancelled') {
-        Alert.alert('Ride Cancelled', res.ride.cancelReason || 'This ride was cancelled.', [
-          { text: 'OK', onPress: () => navigation.replace('PassengerHome') },
-        ]);
+        goCancelled(r.cancelReason);
       }
-    }).catch(() => {});
+    }).catch(() => {});      // offline: keep what is on screen, the next poll retries
+  };
+  useEffect(() => {
+    syncFromServer(true);
+    const t = setInterval(() => syncFromServer(false), STATUS_POLL_MS);
+    return () => clearInterval(t);
   }, []);
 
   // ── Socket listeners ──────────────────────────────────────────────────────
@@ -128,10 +176,8 @@ export default function ActiveRideScreen({ navigation, route }) {
         return;
       }
       setOffRoute({ offRouteM: data.offRouteM });
-      Alert.alert('⚠️ Unusual Route Detected', data.message, [
-        { text: 'OK' },
-        { text: '🆘 SOS', style: 'destructive', onPress: handleSOS },
-      ]);
+      setDeviationAlert({ message: data.message, offRouteM: data.offRouteM, again: !!data.again });
+      Vibration.vibrate([0, 500, 250, 500]);
     });
 
     onGuardianNotified(data => {
@@ -148,25 +194,35 @@ export default function ActiveRideScreen({ navigation, route }) {
 
     // When the driver enters the correct OTP the server emits 'ride:started'
     // Ride is now officially started — hide OTP modal, start timer
-    onRideStarted(() => {
+    onRideStarted(data => {
+      if (data?.rideId && String(data.rideId) !== String(ride?._id)) return;
+      setRideStatus('in_progress');
       setOtpVerified(true);
       setShowOtpModal(false);
-      startTime.current = Date.now();
+      if (!startTime.current) startTime.current = data?.startTime ? new Date(data.startTime).getTime() : Date.now();
+      Vibration.vibrate(300);
+    });
+
+    const offArrived = onDriverArrived(data => {
+      if (data?.rideId && String(data.rideId) !== String(ride?._id)) return;
+      setRideStatus('arrived');
+      setShowOtpModal(true);
+      Vibration.vibrate([0, 300, 150, 300]);
     });
 
     // Driver completed the ride — the server sends the final fare
     onRideFinished(data => {
-      navigation.replace('RideComplete', {
-        ride: { ...ride, actualFare: data.fare, farePerPassenger: data.farePerPassenger },
-        driver,
-        rideTime: rideTimeRef.current,
-      });
+      if (data?.rideId && String(data.rideId) !== String(ride?._id)) return;
+      // Full ride record (final fare, distance, duration) comes from the server
+      rideAPI.getById(ride._id)
+        .then(res => goComplete(res.ride))
+        .catch(() => goComplete({ ...ride, status: 'completed', actualFare: data.fare, farePerPassenger: data.farePerPassenger,
+          durationMinutes: data.durationMinutes, billedDistanceKm: data.distanceKm }));
     });
 
     onFakeRideAlert(data => {
-      Alert.alert('🚨 Ride Cancelled', data.message, [
-        { text: 'OK', onPress: () => navigation.replace('PassengerHome') },
-      ]);
+      if (data?.rideId && String(data.rideId) !== String(ride?._id)) return;
+      goCancelled(data.message);
     });
 
     // Safe points may have changed on the Safe Points screen
@@ -174,7 +230,14 @@ export default function ActiveRideScreen({ navigation, route }) {
       if (ride?._id) rideAPI.getById(ride._id).then(r => setSafePoints(r.ride?.safePoints || [])).catch(() => {});
     });
     const offAck = onEvent('ride:safe-point-acknowledged', d => {
-      if (String(d?.rideId) === String(ride?._id)) Alert.alert('✅ Driver acknowledged', `Your driver is taking you to ${d.point?.name || 'your safe point'}.`);
+      if (String(d?.rideId) !== String(ride?._id)) return;
+      if (d.dropoffLocation) setDropoff(d.dropoffLocation);
+      if (d.plannedRoute?.length > 1) { setPlannedLine(d.plannedRoute.map(([lng, lat]) => [lat, lng])); setOffRoute(null); }
+      setSafeRequest({ name: d.point?.name, acknowledged: true, fare: d.estimatedFare });
+      if (d.estimatedFare != null) setLiveFare(f => f ?? d.estimatedFare);
+      Alert.alert('✅ Safe drop-off confirmed',
+        `Your driver is taking you to ${d.point?.name || 'your safe point'}.`
+        + (d.destinationChanged ? `\n\nYour destination was changed. New estimated fare: Rs ${d.estimatedFare}. The final fare is based on the actual trip.` : ''));
     });
     // The driver raised SOS on this ride
     const offSos = onEvent('sos:raised', d => {
@@ -184,9 +247,7 @@ export default function ActiveRideScreen({ navigation, route }) {
     // The driver cancelled (e.g. could not reach the pickup)
     const offCancelled = onRideCancelled(data => {
       if (String(data?.rideId) !== String(ride?._id)) return;
-      Alert.alert('Ride Cancelled', data.message || 'This ride was cancelled.', [
-        { text: 'OK', onPress: () => navigation.replace('PassengerHome') },
-      ]);
+      goCancelled(data.message);
     });
 
     return () => {
@@ -198,7 +259,7 @@ export default function ActiveRideScreen({ navigation, route }) {
       offEvent('ride:finished');
       offEvent('ride:fake-ride-alert');
       offCancelled && offCancelled();
-      offFocus && offFocus(); offAck && offAck(); offSos && offSos();
+      offFocus && offFocus(); offAck && offAck(); offSos && offSos(); offArrived && offArrived();
     };
   }, []);
 
@@ -241,15 +302,55 @@ export default function ActiveRideScreen({ navigation, route }) {
     });
   }, [otpVerified, tripSmsDone]);
 
-  // Guardian Mode: send the live trip link from her own phone (WhatsApp, SMS…)
+  // Guardian Mode: send the live trip link from her own phone — over the
+  // internet (WhatsApp) or any other app. No SMS balance needed.
+  const tripMessage = () => {
+    const d = driverInfo || {};
+    const plate = d.licensePlate || d.driverDetails?.licensePlate;
+    const car = [d.driverDetails?.vehicleColor, d.driverDetails?.vehicleMake, d.driverDetails?.vehicleModel].filter(Boolean).join(' ');
+    return `🌸 I'm on a Mehfooz Ride to ${dropoff?.address || 'my destination'}`
+      + (d.name ? ` with ${d.name}${car ? `, ${car}` : ''}${plate ? ` (${plate})` : ''}` : '')
+      + `. Follow my trip live: ${fullUrl(shareLink)}`;
+  };
   const shareTrip = () => {
     if (!shareLink) { Alert.alert('Link not ready', 'Please try again in a moment.'); return; }
-    const d = driver || {};
-    Share.share({
-      message: `🌸 I'm on a Mehfooz Ride to ${ride?.dropoffLocation?.address || 'my destination'}`
-        + (d.name ? ` with ${d.name}${d.licensePlate ? ` (${d.licensePlate})` : ''}` : '')
-        + `. Follow my trip live: ${fullUrl(shareLink)}`,
-    }).catch(() => {});
+    Share.share({ message: tripMessage() }).catch(() => {});
+  };
+  const shareWhatsApp = async () => {
+    if (!shareLink) { Alert.alert('Link not ready', 'Please try again in a moment.'); return; }
+    const text = encodeURIComponent(tripMessage());
+    try { await Linking.openURL(`whatsapp://send?text=${text}`); }
+    catch {
+      try { await Linking.openURL(`https://wa.me/?text=${text}`); }
+      catch { Alert.alert('WhatsApp not available', 'WhatsApp is not installed. Use "Share trip" to send the link another way.'); }
+    }
+  };
+  const linkIsLocal = /\/\/(10\.0\.2\.2|localhost|127\.0\.0\.1)[:/]/.test(fullUrl(shareLink) || '');
+
+  // Route deviation alert answers — recorded on the server; monitoring continues either way
+  const answerDeviation = async (choice) => {
+    setDeviationAlert(null);
+    if (choice === 'sos') {
+      rideAPI.respondToDeviation(ride._id, 'sos').catch(() => {});
+      navigation.navigate('SOSScreen', { rideId: ride?._id });
+      return;
+    }
+    if (choice === 'review') {
+      setReviewing(r => !r || true);
+      setReviewKey(k => k + 1);
+    }
+    try {
+      const res = await rideAPI.respondToDeviation(ride._id, choice);
+      if (choice === 'report') {
+        Alert.alert('🚩 Reported', 'The safety team has your report and the car\'s location. Route monitoring stays on. Use SOS if you feel unsafe.');
+      } else if (choice === 'trust') {
+        setGuardianBanner('Noted. You will still be alerted if the route changes again.');
+        setTimeout(() => setGuardianBanner(null), 4000);
+      }
+      return res;
+    } catch (e) {
+      Alert.alert('Not saved', e.response?.data?.message || 'Could not reach the server. Use SOS if you feel unsafe.');
+    }
   };
 
   const handleSOS = () => {
@@ -261,7 +362,8 @@ export default function ActiveRideScreen({ navigation, route }) {
 
   // Map shows you and the driver; zooms to fit both once the driver's location arrives
   const mapCenter  = myLocation || { latitude: 31.5204, longitude: 74.3587 };
-  const [dropLng, dropLat] = ride?.dropoffLocation?.coordinates || [];
+  const [dropLng, dropLat] = dropoff?.coordinates || [];
+  const [pickLng, pickLat] = ride?.pickupLocation?.coordinates || [];
   // Route the passenger chose when booking ([lng, lat] on the server → [lat, lng] for the map)
   // Chosen route (pink) under the path actually driven (blue, red while off-route)
   const mapRoutes = [
@@ -270,10 +372,18 @@ export default function ActiveRideScreen({ navigation, route }) {
   ];
   const mapMarkers = [
     ...(myLocation ? [{ id: 'me', ...myLocation, label: 'You', color: '#2D7FF9' }] : []),
-    ...(dropLat != null ? [{ id: 'dropoff', latitude: dropLat, longitude: dropLng, label: 'Destination', emoji: '🏁' }] : []),
+    ...(pickLat != null && !otpVerified ? [{ id: 'pickup', latitude: pickLat, longitude: pickLng, label: 'Pickup', color: '#27AE60' }] : []),
+    ...(dropLat != null ? [{ id: 'dropoff', latitude: dropLat, longitude: dropLng, label: safeRequest?.acknowledged ? `Safe drop-off: ${safeRequest.name}` : 'Destination', emoji: '🏁' }] : []),
     ...(driverLoc  ? [{ id: 'driver', ...driverLoc, label: driver?.name || 'Your Driver', emoji: '🚗' }] : []),
     ...safePoints.map(s => ({ id: `safe-${s._id}`, latitude: s.coordinates[1], longitude: s.coordinates[0], label: `⭐ ${s.name}`, emoji: '⭐' })),
   ];
+
+  const d = driverInfo || {};
+  const driverPhoto = d.photo || null;
+  const avg = d.averageRating ?? d.rating;
+  const driverRatingText = (d.totalRatings ?? 1) > 0 && avg ? Number(avg).toFixed(1) : 'New';
+  const vehicleText = [d.driverDetails?.vehicleColor || d.vehicleColor, d.driverDetails?.vehicleMake, d.driverDetails?.vehicleModel].filter(Boolean).join(' ') || d.vehicle || '';
+  const plateText = d.driverDetails?.licensePlate || d.licensePlate || '';
 
   return (
     <View style={styles.screen}>
@@ -285,7 +395,7 @@ export default function ActiveRideScreen({ navigation, route }) {
         markers={mapMarkers}
         routes={mapRoutes}
         fitToContent={mapMarkers.length > 1 || mapRoutes.length > 0}
-        fitKey={`${plannedLine.length}|${!!driverLoc}`}
+        fitKey={`${plannedLine.length}|${!!driverLoc}|${rideStatus}|${reviewKey}|${dropLat}`}
       />
 
       {/* ── FIXED OTP MODAL ─────────────────────────────────────────────────
@@ -340,6 +450,27 @@ export default function ActiveRideScreen({ navigation, route }) {
         </View>
       </Modal>
 
+      {/* Route deviation alert — four choices, monitoring is never switched off */}
+      <Modal visible={!!deviationAlert} transparent animationType="fade" onRequestClose={() => setDeviationAlert(null)}>
+        <View style={styles.otpOverlay}>
+          <View style={styles.devCard}>
+            <Text style={styles.devTitle}>⚠️ Route Deviation Detected!</Text>
+            <Text style={styles.devMsg}>
+              {deviationAlert?.again ? deviationAlert.message : 'The driver appears to be travelling on a different route than the planned route.'}
+            </Text>
+            {deviationAlert?.offRouteM != null && (
+              <Text style={styles.devSub}>About {deviationAlert.offRouteM} m away from the planned (pink) route.</Text>
+            )}
+            {DEVIATION_OPTIONS.map(o => (
+              <TouchableOpacity key={o.id} onPress={() => answerDeviation(o.id)} style={[styles.devBtn, { backgroundColor: o.bg }]}>
+                <Text style={styles.devBtnTxt}>{o.label}</Text>
+                <Text style={styles.devBtnHint}>{o.hint}</Text>
+              </TouchableOpacity>
+            ))}
+          </View>
+        </View>
+      </Modal>
+
       {/* Guardian Notification Banner */}
       {guardianBanner && (
         <View style={styles.guardianBanner}>
@@ -356,13 +487,18 @@ export default function ActiveRideScreen({ navigation, route }) {
         </TouchableOpacity>
       )}
 
-      {/* Top Info Bar */}
+      {/* Top Info Bar — status, driver, rating, vehicle */}
       <LinearGradient colors={[C.plum, C.rose]} style={styles.topBar}>
-        <View>
-          <Text style={styles.driverName}>🚗 {driver?.name || 'Your driver'}</Text>
-          <Text style={styles.driverSub}>
-            {driver?.driverDetails?.vehicleMake || driver?.vehicle || ''} ·{' '}
-            {driver?.driverDetails?.licensePlate || driver?.licensePlate || ''}
+        {driverPhoto
+          ? <Image source={authImage(driverPhoto)} style={styles.driverPhoto} />
+          : <View style={[styles.driverPhoto, { alignItems: 'center', justifyContent: 'center' }]}><Text style={{ fontSize: 22 }}>👩</Text></View>}
+        <View style={{ flex: 1, marginHorizontal: 10 }}>
+          <Text style={styles.statusTitle}>{(STATUS_TEXT[rideStatus] || STATUS_TEXT.accepted).title}</Text>
+          <Text style={styles.driverName} numberOfLines={1}>
+            {driverInfo?.name || 'Your driver'} · ⭐ {driverRatingText}
+          </Text>
+          <Text style={styles.driverSub} numberOfLines={1}>
+            {vehicleText || 'Vehicle'} · <Text style={{ fontWeight: '800', color: '#fff' }}>{plateText || '—'}</Text>
           </Text>
         </View>
         {otpVerified
@@ -414,12 +550,22 @@ export default function ActiveRideScreen({ navigation, route }) {
         </Text>
       </View>
 
+      {/* Passenger-requested safe drop-off status */}
+      {safeRequest && (
+        <View style={[styles.safeBar, { borderColor: safeRequest.acknowledged ? C.success : '#E67E22' }]}>
+          <Text style={styles.safeBarTxt}>
+            🛡️ Safe drop-off: {safeRequest.name} — {safeRequest.acknowledged ? '✅ driver confirmed, new destination set' : '⏳ waiting for the driver to confirm'}
+          </Text>
+        </View>
+      )}
+
       {/* Safety Action Buttons */}
       <View style={styles.actions}>
         {[
           { ico: '🆘',  lbl: 'SOS',       color: C.danger,  bg: C.dangerBg,  fn: handleSOS },
           { ico: '🤙',  lbl: 'Fake Call', color: '#D4376A', bg: '#FFE4EF',   fn: () => navigation.navigate('FakeCall') },
-          { ico: '📍',  lbl: 'Safe Drop', color: C.info,    bg: C.infoBg,    fn: () => navigation.navigate('SafePoints', { rideId: ride?._id }) },
+          { ico: '🛡️',  lbl: 'Safe Drop', color: C.info,    bg: C.infoBg,    fn: () => navigation.navigate('SafePoints', { rideId: ride?._id, safeDropOff: true }) },
+          { ico: '💬', lbl: 'WhatsApp',  color: '#128C7E', bg: '#E7F8EE',   fn: shareWhatsApp },
           { ico: '📤', lbl: 'Share trip', color: C.plum,    bg: C.plumLight, fn: shareTrip },
         ].map(b => (
           <TouchableOpacity key={b.lbl} onPress={b.fn}
@@ -429,6 +575,10 @@ export default function ActiveRideScreen({ navigation, route }) {
           </TouchableOpacity>
         ))}
       </View>
+
+      {linkIsLocal && (
+        <Text style={styles.localNote}>Note: this server runs on a local computer, so the live link only opens on this network. Set PUBLIC_BASE_URL on the server for guardians anywhere.</Text>
+      )}
 
       {/* Cancel before pickup — once started, the driver completes the ride */}
       {otpVerified ? (
@@ -461,6 +611,18 @@ const styles = StyleSheet.create({
   screen:              { flex: 1, backgroundColor: C.bg },
   map:                 { flex: 1 },
   topBar:              { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', padding: 14, paddingTop: 50 },
+  statusTitle:         { color: '#fff', fontSize: 16, fontWeight: '900', marginBottom: 2 },
+  driverPhoto:         { width: 46, height: 46, borderRadius: 23, backgroundColor: 'rgba(255,255,255,0.25)', borderWidth: 2, borderColor: '#fff' },
+  devCard:             { backgroundColor: '#fff', borderTopLeftRadius: 26, borderTopRightRadius: 26, padding: 20 },
+  devTitle:            { fontSize: 19, fontWeight: '900', color: '#C0392B', textAlign: 'center', marginBottom: 6 },
+  devMsg:              { fontSize: 13, color: C.text, textAlign: 'center', lineHeight: 19 },
+  devSub:              { fontSize: 11, color: C.muted, textAlign: 'center', marginTop: 4, marginBottom: 6 },
+  devBtn:              { borderRadius: 14, paddingVertical: 11, paddingHorizontal: 14, marginTop: 8 },
+  devBtnTxt:           { color: '#fff', fontWeight: '800', fontSize: 14 },
+  devBtnHint:          { color: 'rgba(255,255,255,0.9)', fontSize: 10, marginTop: 2 },
+  safeBar:             { backgroundColor: '#fff', borderWidth: 1.5, borderRadius: 12, marginHorizontal: 12, marginTop: 8, padding: 9 },
+  safeBarTxt:          { fontSize: 11, fontWeight: '700', color: C.text },
+  localNote:           { fontSize: 9, color: C.muted, textAlign: 'center', marginHorizontal: 14 },
   driverName:          { color: '#fff', fontSize: 15, fontWeight: '800' },
   driverSub:           { color: 'rgba(255,255,255,0.7)', fontSize: 11, marginTop: 2 },
   timer:               { color: '#fff', fontSize: 20, fontWeight: '900' },

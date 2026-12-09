@@ -26,6 +26,32 @@ const MOOD_LABEL = {
   introvert: '🎧 Introvert — minimal conversation',
   friendly:  '😊 Friendly',
 };
+// Shown big on the request and the trip: what the passenger chose when booking
+const MOOD_BADGE = {
+  talkative: { text: 'TALKATIVE RIDE', bg: '#E8F5E9', color: '#2E7D32' },
+  quiet:     { text: 'QUIET RIDE',     bg: '#E3F2FD', color: '#1565C0' },
+  introvert: { text: 'QUIET RIDE · MINIMAL CONVERSATION', bg: '#EDE7F6', color: '#5E35B1' },
+  friendly:  { text: 'FRIENDLY RIDE',  bg: '#FFF3E0', color: '#E65100' },
+};
+const MoodBadge = ({ mood }) => {
+  const m = MOOD_BADGE[mood];
+  return (
+    <View style={[styles.moodBadge, { backgroundColor: m?.bg || C.border }]}>
+      <Text style={[styles.moodBadgeTxt, { color: m?.color || C.muted }]}>Passenger Preference: {m?.text || 'NOT SPECIFIED'}</Text>
+      {!!MOOD_LABEL[mood] && <Text style={[styles.moodBadgeSub, { color: m?.color || C.muted }]}>{MOOD_LABEL[mood]}</Text>}
+    </View>
+  );
+};
+const fmtDist = (m) => (m >= 1000 ? `${(m / 1000).toFixed(1)} km` : `${Math.max(10, Math.round(m / 10) * 10)} m`);
+// How often the route is recalculated while driving, and after how far a move
+const NAV_REFRESH_MS = 20000;
+const NAV_MOVE_M = 150;
+const metersBetween = (a, b) => {
+  const R = 6371000, rad = (d) => (d * Math.PI) / 180;
+  const dLat = rad(b.latitude - a.latitude), dLng = rad(b.longitude - a.longitude);
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.latitude)) * Math.cos(rad(b.latitude)) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+};
 
 const STATUS_LABEL = {
   accepted:    { text: 'Go to pickup',  color: C.info },
@@ -55,6 +81,11 @@ export default function DriverAcceptRideScreen({ navigation, route }) {
   const [myLoc,    setMyLoc]    = useState(null);
   const [safePts,  setSafePts]  = useState({});           // rideId → passenger's safe points
   const [safeReq,  setSafeReq]  = useState(null);         // { rideId, passengerName, point, route }
+  const [nav,      setNav]      = useState(null);         // { target, distanceKm, durationMin, coordinates, steps }
+  const [navErr,   setNavErr]   = useState(null);
+  const [gpsErr,   setGpsErr]   = useState(null);
+  const navFrom = useRef(null);                            // where the current route was calculated from
+  const myLocRef = useRef(null);
   const closed = useRef(false);
   const accepting = useRef(false);
 
@@ -121,6 +152,16 @@ export default function DriverAcceptRideScreen({ navigation, route }) {
         setSafeReq(d);
         Vibration.vibrate([0, 400, 200, 400]);
       }),
+      onEvent('ride:safe-point-request-cancelled', d => {
+        if (!mine(d?.rideId)) return;
+        setSafeReq(null);
+        Alert.alert('Request withdrawn', 'The passenger cancelled her safe drop-off request. Continue to the original destination.');
+      }),
+      onEvent('ride:destination-changed', d => {
+        if (!mine(d?.rideId) || !d.dropoffLocation) return;
+        updateStop(d.rideId, { dropoffAddress: d.dropoffLocation.address, dropoffCoordinates: d.dropoffLocation.coordinates, ...(d.estimatedFare != null ? { fare: d.estimatedFare } : {}) });
+        navFrom.current = null;          // recalculate navigation to the new destination
+      }),
       onEvent('sos:raised', d => {
         if (!mine(d?.rideId) || d.byRole !== 'passenger') return;
         const s = stops.find(x => String(x.rideId) === String(d.rideId));
@@ -146,16 +187,45 @@ export default function DriverAcceptRideScreen({ navigation, route }) {
     const send = () => Geolocation.getCurrentPosition(
       pos => {
         const c = { latitude: pos.coords.latitude, longitude: pos.coords.longitude };
-        setMyLoc(c);
+        setMyLoc(c); myLocRef.current = c; setGpsErr(null);
         emitDriverLocation([c.longitude, c.latitude], activeIds, pos.coords.accuracy);
       },
-      () => {},
+      (e) => setGpsErr(e?.code === 1
+        ? 'Location permission is off — the passenger cannot see you and navigation is unavailable.'
+        : 'GPS signal not found — your position is not being shared. Check that Location is on.'),
       { enableHighAccuracy: true, timeout: 5000, maximumAge: 10000 }
     );
     send();
     const interval = setInterval(send, 5000);
     return () => clearInterval(interval);
   }, [activeIds.join(',')]);
+
+  // ── Navigation: road route + turn-by-turn from the server ────────────────
+  // To the pickup before the trip, to the destination once she is on board.
+  // Recalculated every 20 s and whenever the car has moved 150 m.
+  const navTarget = stop && ACTIVE.includes(stop.status) ? `${stop.rideId}|${stop.status === 'in_progress' ? 'drop' : 'pick'}` : null;
+  const loadNav = async () => {
+    if (!stop || !ACTIVE.includes(stop.status)) { setNav(null); return; }
+    const here = myLocRef.current;
+    try {
+      const res = await rideAPI.navigation(stop.rideId, here);
+      navFrom.current = here || { latitude: res.from?.[0], longitude: res.from?.[1] };
+      setNav(res); setNavErr(null);
+    } catch (e) {
+      setNavErr(e.response?.data?.message || 'Directions unavailable — check your connection.');
+    }
+  };
+  useEffect(() => {
+    if (phase !== 'active' || !navTarget) { setNav(null); return; }
+    setNav(null); navFrom.current = null;
+    loadNav();
+    const t = setInterval(loadNav, NAV_REFRESH_MS);
+    return () => clearInterval(t);
+  }, [phase, navTarget]);
+  useEffect(() => {
+    if (!navTarget || !myLoc) return;
+    if (!navFrom.current || metersBetween(navFrom.current, myLoc) > NAV_MOVE_M) loadNav();
+  }, [myLoc, navTarget]);
 
   // All passengers finished → summary
   useEffect(() => {
@@ -300,8 +370,11 @@ export default function DriverAcceptRideScreen({ navigation, route }) {
     }),
     ...Object.values(safePts).flat().map(sp => ({ id: `safe-${sp._id}`, latitude: sp.coordinates[1], longitude: sp.coordinates[0], emoji: '⭐', label: `Safe point: ${sp.name}` })),
   ];
-  const mapRoutes = safeReq?.route?.coordinates ? [{ id: 'to-safe', coordinates: safeReq.route.coordinates, color: C.success, weight: 5 }] : [];
-  const mapFitKey = `${phase}|${shown.map(s => s.status).join(',')}|${safeReq?.point?._id || ''}`;
+  const mapRoutes = [
+    ...(nav?.coordinates?.length > 1 ? [{ id: 'nav', coordinates: nav.coordinates, color: nav.target === 'pickup' ? '#2D7FF9' : C.rose, weight: 6, opacity: 0.85, dashed: nav.source === 'straight_line' }] : []),
+    ...(safeReq?.route?.coordinates && !safeReq.acknowledged ? [{ id: 'to-safe', coordinates: safeReq.route.coordinates, color: C.success, weight: 5 }] : []),
+  ];
+  const mapFitKey = `${phase}|${shown.map(s => s.status).join(',')}|${safeReq?.point?._id || ''}|${nav?.target || ''}|${stop?.dropoffAddress || ''}`;
 
   // ── Done ─────────────────────────────────────────────────────────────────
   if (phase === 'done') {
@@ -415,6 +488,29 @@ export default function DriverAcceptRideScreen({ navigation, route }) {
         <OSMMap style={styles.map} center={myLoc || latLng(shown[0]?.pickupCoordinates)} zoom={14}
           markers={markers} routes={mapRoutes} fitToContent={markers.length > 1} fitKey={mapFitKey} />
 
+        {!!gpsErr && phase === 'active' && <View style={styles.gpsErr}><Text style={styles.gpsErrTxt}>📡 {gpsErr}</Text></View>}
+
+        {/* Turn-by-turn navigation */}
+        {phase === 'active' && stop && ACTIVE.includes(stop.status) && (
+          <View style={styles.navCard}>
+            <Text style={styles.navHead}>
+              🧭 {nav?.target === 'dropoff' ? 'To destination' : 'To pickup'}
+              {nav ? ` · ${nav.distanceKm} km · ~${nav.durationMin} min` : ''}
+            </Text>
+            {nav?.steps?.length > 0 ? (
+              <>
+                <Text style={styles.navNext}>{nav.steps[0].instruction}{nav.steps[0].distanceM ? ` — ${fmtDist(nav.steps[0].distanceM)}` : ''}</Text>
+                {nav.steps.slice(1, 4).map((st, i) => (
+                  <Text key={i} style={styles.navStep}>then {st.instruction.charAt(0).toLowerCase() + st.instruction.slice(1)}{st.distanceM ? ` (${fmtDist(st.distanceM)})` : ''}</Text>
+                ))}
+              </>
+            ) : (
+              <Text style={styles.navStep}>{navErr || nav?.warning || (nav ? '' : 'Calculating route…')}</Text>
+            )}
+            {!!nav?.warning && nav.steps?.length > 0 && <Text style={styles.navStep}>{nav.warning}</Text>}
+          </View>
+        )}
+
         {/* Passenger asked to be taken to a safe point */}
         {safeReq && (
           <View style={styles.safeReq}>
@@ -426,8 +522,8 @@ export default function DriverAcceptRideScreen({ navigation, route }) {
             </Text>
             <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
               {!safeReq.acknowledged
-                ? <TouchableOpacity onPress={acknowledgeSafePoint} style={[styles.safeReqBtn, { backgroundColor: C.success }]}><Text style={styles.actionBtnText}>✓ Going there</Text></TouchableOpacity>
-                : <Text style={{ color: C.success, fontWeight: '700', alignSelf: 'center' }}>✓ Acknowledged</Text>}
+                ? <TouchableOpacity onPress={acknowledgeSafePoint} style={[styles.safeReqBtn, { backgroundColor: C.success }]}><Text style={styles.actionBtnText}>✓ Confirm & go there</Text></TouchableOpacity>
+                : <Text style={{ color: C.success, fontWeight: '700', alignSelf: 'center' }}>✓ Confirmed — now your destination</Text>}
               <TouchableOpacity onPress={() => navigateTo(safeReq.point.coordinates)} style={[styles.safeReqBtn, { backgroundColor: C.info }]}><Text style={styles.actionBtnText}>🧭 Navigate</Text></TouchableOpacity>
             </View>
           </View>
@@ -442,7 +538,6 @@ export default function DriverAcceptRideScreen({ navigation, route }) {
                   <View style={styles.paxAvatar}><Text style={{ fontSize: 26 }}>👩</Text></View>
                   <View style={{ flex: 1 }}>
                     <Text style={styles.paxName}>{s.passengerName || 'Passenger'}{offer?.isPooled ? ` · stop ${i + 1}` : ''}</Text>
-                    <Text style={styles.paxMood}>{MOOD_LABEL[s.moodPreference] || MOOD_LABEL.quiet}</Text>
                     {s.passengerRating ? <Text style={styles.paxMood}>⭐ {Number(s.passengerRating).toFixed(1)}</Text> : null}
                   </View>
                   <View style={{ alignItems: 'flex-end' }}>
@@ -450,6 +545,7 @@ export default function DriverAcceptRideScreen({ navigation, route }) {
                     <Text style={styles.fareDist}>{s.distanceKm} km · ~{s.durationMin} min</Text>
                   </View>
                 </View>
+                <MoodBadge mood={s.moodPreference} />
                 <View style={styles.routeBox}>
                   <View style={styles.routeRow}><View style={[styles.dot, { backgroundColor: C.success }]} /><Text style={styles.routeText} numberOfLines={2}>{s.pickupAddress}</Text></View>
                   <View style={styles.routeLine} />
@@ -499,7 +595,6 @@ export default function DriverAcceptRideScreen({ navigation, route }) {
                   <View style={styles.paxAvatar}><Text style={{ fontSize: 26 }}>👩</Text></View>
                   <View style={{ flex: 1 }}>
                     <Text style={styles.paxName}>{stop.passengerName}</Text>
-                    <Text style={styles.paxMood}>{MOOD_LABEL[stop.moodPreference] || MOOD_LABEL.quiet}</Text>
                   </View>
                   <View style={{ alignItems: 'flex-end' }}>
                     <Text style={styles.fareAmt}>Rs {stop.finalFare ?? stop.fare}</Text>
@@ -508,6 +603,7 @@ export default function DriverAcceptRideScreen({ navigation, route }) {
                     )}
                   </View>
                 </View>
+                <MoodBadge mood={stop.moodPreference} />
                 <View style={styles.routeBox}>
                   <View style={styles.routeRow}><View style={[styles.dot, { backgroundColor: C.success }]} /><Text style={styles.routeText} numberOfLines={2}>{stop.pickupAddress}</Text></View>
                   <View style={styles.routeLine} />
@@ -586,6 +682,15 @@ export default function DriverAcceptRideScreen({ navigation, route }) {
 }
 
 const styles = StyleSheet.create({
+  moodBadge:        { borderRadius: 12, paddingVertical: 8, paddingHorizontal: 12, marginTop: 10 },
+  moodBadgeTxt:     { fontSize: 13, fontWeight: '900', letterSpacing: 0.3 },
+  moodBadgeSub:     { fontSize: 11, marginTop: 2, fontWeight: '600' },
+  navCard:          { backgroundColor: '#fff', marginHorizontal: 12, marginTop: 10, borderRadius: 14, padding: 12, borderLeftWidth: 5, borderLeftColor: '#2D7FF9' },
+  navHead:          { fontSize: 12, fontWeight: '800', color: C.muted },
+  navNext:          { fontSize: 16, fontWeight: '900', color: C.text, marginTop: 4 },
+  navStep:          { fontSize: 12, color: C.muted, marginTop: 3 },
+  gpsErr:           { backgroundColor: '#FDEDEC', marginHorizontal: 12, marginTop: 10, borderRadius: 12, padding: 10 },
+  gpsErrTxt:        { color: '#C0392B', fontSize: 12, fontWeight: '700' },
   navBtn:       { backgroundColor: '#fff', borderWidth: 1.5, borderColor: C.info, marginBottom: 8 },
   cashBtn:      { backgroundColor: C.success, borderRadius: 10, paddingHorizontal: 8, paddingVertical: 5 },
   cashBtnText:  { color: '#fff', fontSize: 10, fontWeight: '800' },

@@ -107,6 +107,12 @@ const RideSchema = new mongoose.Schema(
         startLocation: { type: [Number] },   // [lng, lat]
         maxOffRouteM:  { type: Number, default: 0 },
         thresholdM:    { type: Number },
+        // What the passenger chose on the alert. Monitoring continues whatever she picks.
+        responses: [{
+          response: { type: String, enum: ["trust", "review", "report", "sos"] },
+          at:       { type: Date, default: Date.now },
+          location: { type: [Number], default: undefined },   // driver's [lng, lat] at that moment
+        }],
       },
     ],
     // Safe points the passenger marked for this trip (real map locations)
@@ -126,6 +132,22 @@ const RideSchema = new mongoose.Schema(
       requestedAt: { type: Date },
       acknowledgedAt: { type: Date },
     },
+    // Drop-off before any change (kept so the original booking is never lost)
+    originalDropoffLocation: {
+      address:     { type: String },
+      coordinates: { type: [Number], default: undefined },
+    },
+    // Every confirmed destination change (e.g. passenger-requested safe drop-off)
+    destinationChanges: [{
+      reason:        { type: String, enum: ["safe_drop_off"], default: "safe_drop_off" },
+      from:          { address: String, coordinates: { type: [Number], default: undefined } },
+      to:            { address: String, coordinates: { type: [Number], default: undefined } },
+      requestedAt:   { type: Date },
+      confirmedAt:   { type: Date },
+      oldEstimatedFare: { type: Number },
+      newEstimatedFare: { type: Number },
+      newRouteKm:    { type: Number },
+    }],
     lastProgress: {
       remainingKm: Number, progressPct: Number, etaMin: Number, offRouteM: Number, at: Date,
     },

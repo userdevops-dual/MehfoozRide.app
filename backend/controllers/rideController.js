@@ -8,6 +8,7 @@
 const Ride     = require("../models/Ride");
 const User     = require("../models/User");
 const Rating   = require("../models/Rating");
+const Complaint = require("../models/Complaint");
 const RidePool = require("../models/RidePool");
 const config   = require("../config/appConfig");
 const { haversine } = require("../utils/routeDeviation");
@@ -294,10 +295,26 @@ exports.acceptRide = async (req, res) => {
       licensePlate: driver.driverDetails?.licensePlate,
     };
 
+    // Where the driver is now and how long until she reaches each pickup (real road route)
+    const fresh = driver.locationUpdatedAt && Date.now() - driver.locationUpdatedAt.getTime() < 5 * 60 * 1000;
+    const driverAt = fresh ? fromLngLat(driver.location.coordinates) : null;
+    const etaTo = async (r) => {
+      if (!driverAt) return null;
+      try {
+        const route = (await geo.routes(driverAt, fromLngLat(r.pickupLocation.coordinates)))[0];
+        return { distanceKm: route.distanceKm, etaMin: route.durationMin, source: "road" };
+      } catch {
+        const km = haversine(driverAt.lat, driverAt.lng, r.pickupLocation.coordinates[1], r.pickupLocation.coordinates[0]) * 1.3;
+        return { distanceKm: Math.round(km * 10) / 10, etaMin: Math.max(1, Math.round(km * 3)), source: "estimate" };
+      }
+    };
+
     for (const r of rides) {
       // The server tells each passenger directly (does not depend on the driver's app)
       realtime.toUser(r.passenger._id, "ride:driver-found", {
-        rideId: r._id, driver: driverInfo,
+        rideId: r._id,
+        driver: { ...driverInfo, location: driverAt ? driver.location.coordinates : null },
+        toPickup: await etaTo(r),
         pool: rides.length > 1 ? { passengers: rides.length, yourFare: r.farePerPassenger } : null,
       });
       rideShare.notifyGuardians(r._id, "driver_assigned");   // honest delivery status is stored on the ride
@@ -370,6 +387,11 @@ exports.driverArrived = async (req, res) => {
     ride.arrivedAt = Date.now();
     await ride.save();
 
+    // The server tells the passenger directly — her screen must not depend on the driver's app
+    realtime.toUser(ride.passenger, "ride:driver-at-pickup", {
+      rideId: ride._id, status: "arrived", message: "Your driver has arrived! Please come out 🌸",
+    });
+
     res.status(200).json({ success: true, message: "Arrival marked. Ask passenger for OTP." });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
@@ -409,6 +431,12 @@ exports.verifyOTP = async (req, res) => {
 
         await User.findByIdAndUpdate(req.user.id, { otpFailureFlagged: true });
 
+        realtime.toUser(ride.passenger, "ride:fake-ride-alert", {
+          rideId: ride._id, failureCount: ride.otpFailureCount,
+          message: "🚨 Ride cancelled: the driver entered a wrong OTP 3 times. The incident was reported to the safety team.",
+        });
+        realtime.toAdmins("admin:fake-ride-alert", { rideId: ride._id, failureCount: ride.otpFailureCount, timestamp: new Date() });
+
         return res.status(400).json({
           success: false,
           message: `⚠️ Ride CANCELLED after ${ride.otpFailureCount} wrong OTP attempts. This incident has been reported to safety team.`,
@@ -418,6 +446,13 @@ exports.verifyOTP = async (req, res) => {
         });
       }
       await ride.save();
+
+      if (ride.otpFailureCount >= 2) {
+        realtime.toUser(ride.passenger, "ride:otp-warning", {
+          rideId: ride._id, failureCount: ride.otpFailureCount,
+          message: `⚠️ Your driver has entered a wrong OTP ${ride.otpFailureCount} times. If you feel unsafe, use SOS.`,
+        });
+      }
 
       const warningMessage = ride.otpFailureCount === 2
         ? `⚠️ 2nd wrong OTP. ONE more failure will cancel this ride and alert the safety team.`
@@ -443,7 +478,23 @@ exports.verifyOTP = async (req, res) => {
       .populate("driver", "name phone driverDetails");
 
     const activeGuardians = (fullRide.passenger.guardianContacts || []).filter(c => c.isActive);
-    rideShare.notifyGuardians(ride._id, "ride_started");
+
+    // Passenger's app switches to live tracking as soon as this arrives
+    const passengerRoom = fullRide.passenger._id;
+    realtime.toUser(passengerRoom, "ride:started", {
+      rideId: ride._id, status: "in_progress", startTime: ride.startedAt,
+      message: "Your ride has started! Enjoy the journey 🚗",
+    });
+    rideShare.notifyGuardians(ride._id, "ride_started").then(results => {
+      if (!results?.length) return;
+      const sent = results.filter(c => c.status === "sent").length;
+      realtime.toUser(passengerRoom, "guardian:notified", {
+        event: "ride_started",
+        message: sent
+          ? `🛡️ ${sent} guardian(s) were sent your live trip link.`
+          : `🛡️ Demo mode: the guardian message was logged, not sent. Tap "Share trip" to send your live link yourself.`,
+      });
+    }).catch(() => {});
 
     res.status(200).json({
       success: true,
@@ -532,6 +583,17 @@ exports.completeRide = async (req, res) => {
     const fullRide = await Ride.findById(ride._id).populate("passenger", "name phone guardianContacts");
     const activeGuardians = (fullRide.passenger.guardianContacts || []).filter(c => c.isActive);
     rideShare.notifyGuardians(done._id, "ride_completed");
+
+    const drv = await User.findById(ride.driver).select("name driverDetails.vehicleMake driverDetails.vehicleModel driverDetails.vehicleColor driverDetails.licensePlate");
+    realtime.toUser(ride.passenger, "ride:finished", {
+      rideId: done._id, status: "completed",
+      fare: done.actualFare, farePerPassenger: done.farePerPassenger, fareBreakdown: done.fareBreakdown,
+      durationMinutes, distanceKm: billed.distanceKm, distanceSource: billed.source,
+      pickup: done.pickupLocation?.address, dropoff: done.dropoffLocation?.address,
+      completedAt: done.completedAt, settlement: done.settlement,
+      driver: drv ? { name: drv.name, ...drv.driverDetails?.toObject?.() } : null,
+      message: "You have arrived safely! 🌸 Please rate your driver.",
+    });
 
     res.status(200).json({
       success: true,
@@ -643,7 +705,7 @@ exports.submitRating = async (req, res) => {
     res.status(201).json({
       success: true,
       message: "Thank you for your feedback 🌸",
-      rating: { _id: rating._id, stars, tags: cleanTags, categoryRatings: categories, hasComplaint: complaint },
+      rating: { _id: rating._id, stars, tags: cleanTags, categoryRatings: categories, hasComplaint: complaint, comment: rating.comment },
       driverRating: { average: summary.averageRating, count: summary.totalRatings },
     });
   } catch (error) {
@@ -936,17 +998,220 @@ exports.requestSafePoint = async (req, res) => {
   }
 };
 
+// The driver confirms she is taking the passenger to the requested safe point.
+// This is the confirmed step that changes the ride's destination: the original
+// drop-off is kept, the change is recorded, the planned route (used for route
+// monitoring and ETA) is recalculated from the driver's position and the
+// estimated fare is updated. The final fare still comes from the actual trip.
 exports.acknowledgeSafePoint = async (req, res) => {
   try {
-    const ride = await Ride.findOneAndUpdate(
-      { _id: req.params.id, driver: req.user.id, "safePointRequest.pointId": { $exists: true } },
-      { "safePointRequest.acknowledgedAt": new Date() },
-      { new: true }
-    );
+    const ride = await Ride.findOne({ _id: req.params.id, driver: req.user.id, "safePointRequest.pointId": { $exists: true } });
     if (!ride) return res.status(404).json({ success: false, message: "No safe-point request on this ride" });
+    if (ride.safePointRequest.acknowledgedAt) return res.json({ success: true, alreadyAcknowledged: true });
     const point = ride.safePoints.id(ride.safePointRequest.pointId);
-    realtime.toUser(ride.passenger, "ride:safe-point-acknowledged", { rideId: ride._id, point: point && safePointView(point) });
+    if (!point) return res.status(404).json({ success: false, message: "Safe point not found" });
+    const now = new Date();
+    ride.safePointRequest.acknowledgedAt = now;
+
+    let change = null;
+    if (["accepted", "arrived", "in_progress"].includes(ride.status)) {
+      const to = fromLngLat(point.coordinates);
+      const driver = await User.findById(ride.driver).select("location locationUpdatedAt");
+      const fresh = driver?.locationUpdatedAt && Date.now() - driver.locationUpdatedAt.getTime() < 5 * 60 * 1000;
+      // Before pickup the trip still starts at the pickup; on the trip it continues from the car
+      const from = ride.status === "in_progress" && fresh ? fromLngLat(driver.location.coordinates) : fromLngLat(ride.pickupLocation.coordinates);
+      const planned = await planRoutes(from, to);
+      const r = planned.routes[0];
+      const travelledKm = ride.status === "in_progress" ? trackDistanceKm(ride.routeCoordinates) : 0;
+      const elapsedMin = ride.startedAt ? (Date.now() - ride.startedAt.getTime()) / 60000 : 0;
+      const newKm = Math.round((travelledKm + r.distanceKm) * 10) / 10;
+      const newMin = Math.round(elapsedMin + r.durationMin);
+      const newFare = soloFare(newKm, newMin, ride.rideType).total;
+
+      if (!ride.originalDropoffLocation?.coordinates?.length) {
+        ride.originalDropoffLocation = { address: ride.dropoffLocation.address, coordinates: ride.dropoffLocation.coordinates };
+      }
+      change = {
+        reason: "safe_drop_off",
+        from: { address: ride.dropoffLocation.address, coordinates: ride.dropoffLocation.coordinates },
+        to:   { address: point.address ? `${point.name}, ${point.address}` : point.name, coordinates: point.coordinates },
+        requestedAt: ride.safePointRequest.requestedAt, confirmedAt: now,
+        oldEstimatedFare: ride.farePerPassenger || ride.estimatedFare, newEstimatedFare: newFare, newRouteKm: r.distanceKm,
+      };
+      ride.destinationChanges.push(change);
+      ride.dropoffLocation = { address: change.to.address, coordinates: point.coordinates };
+      ride.preferredRoute = {
+        source: planned.source, index: 0, distanceKm: r.distanceKm, durationMin: r.durationMin,
+        summary: `Safe drop-off: ${point.name}`,
+        coordinates: r.coordinates.map(([lat, lng]) => [lng, lat]),
+      };
+      ride.distanceKm = newKm;
+      ride.estimatedDurationMinutes = newMin;
+      ride.estimatedFare = newFare;
+      if (!ride.pool) ride.farePerPassenger = newFare;
+      // A new planned route: any open deviation episode ends here
+      if (ride.routeDeviationActive) {
+        ride.routeDeviationActive = false;
+        const open = ride.routeDeviations.find(d => !d.endedAt);
+        if (open) open.endedAt = now;
+      }
+      routeMonitor.forget(ride._id);
+    }
+    await ride.save();
+
+    const payload = {
+      rideId: ride._id, point: safePointView(point),
+      destinationChanged: !!change,
+      dropoffLocation: ride.dropoffLocation,
+      plannedRoute: routeMonitor.plannedLine(ride),
+      estimatedFare: change?.newEstimatedFare,
+      previousEstimatedFare: change?.oldEstimatedFare,
+    };
+    realtime.toUser(ride.passenger, "ride:safe-point-acknowledged", payload);
+    realtime.toUser(ride.driver, "ride:destination-changed", payload);
+    res.json({ success: true, ...payload });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// Passenger withdraws a safe drop-off request the driver has not confirmed yet
+exports.cancelSafePointRequest = async (req, res) => {
+  try {
+    const ride = await Ride.findById(req.params.id);
+    if (!ride || !isPassenger(ride, req.user)) return res.status(404).json({ success: false, message: "Ride not found" });
+    if (!ride.safePointRequest?.pointId) return res.status(400).json({ success: false, message: "There is no safe drop-off request to cancel" });
+    if (ride.safePointRequest.acknowledgedAt) {
+      return res.status(400).json({ success: false, message: "Your driver already confirmed this drop-off. Ask her to change it, or use SOS if you feel unsafe." });
+    }
+    ride.safePointRequest = undefined;
+    await ride.save();
+    if (ride.driver) realtime.toUser(ride.driver, "ride:safe-point-request-cancelled", { rideId: ride._id });
     res.json({ success: true });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// ════════════════════════════════════════
+//  @route  POST /api/rides/:id/route-deviation/response   (passenger)
+//  { response: "trust" | "review" | "report" | "sos", details? }
+//  Recorded against the latest deviation episode. Never pauses monitoring:
+//  the next time the car leaves the planned route she is alerted again.
+// ════════════════════════════════════════
+const DEVIATION_RESPONSES = ["trust", "review", "report", "sos"];
+exports.respondToDeviation = async (req, res) => {
+  try {
+    const { response, details } = req.body || {};
+    if (!DEVIATION_RESPONSES.includes(response)) return res.status(400).json({ success: false, message: "Unknown response" });
+    const ride = await Ride.findById(req.params.id).populate("driver", "location locationUpdatedAt");
+    if (!ride || !isPassenger(ride, req.user)) return res.status(404).json({ success: false, message: "Ride not found" });
+    const episode = ride.routeDeviations[ride.routeDeviations.length - 1];
+    if (!episode) return res.status(400).json({ success: false, message: "No route deviation was recorded on this ride" });
+
+    const location = ride.driver?.location?.coordinates?.length === 2 ? ride.driver.location.coordinates : undefined;
+    episode.responses.push({ response, at: new Date(), location });
+    await ride.save();
+
+    let complaint = null;
+    if (response === "report") {
+      complaint = await Complaint.create({
+        ride: ride._id, passenger: ride.passenger, driver: ride.driver._id,
+        category: "route_deviation", source: "route_deviation_report", location,
+        description: String(details || "").trim().slice(0, 1500)
+          || `Passenger reported the route as suspicious. Car was about ${episode.maxOffRouteM} m off the planned route (deviation started ${episode.startedAt?.toISOString()}).`,
+        rideStatusAtSubmission: ride.status,
+      });
+      realtime.toAdmins("admin:complaint", { rideId: ride._id, complaintId: complaint._id, category: "route_deviation", source: "route_deviation_report" });
+    }
+    res.json({ success: true, response, complaintId: complaint?._id || null, monitoring: true });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// ════════════════════════════════════════
+//  @route  POST /api/rides/:id/complaints   (passenger)  { category, description, feedback? }
+//  @route  GET  /api/rides/:id/complaints   (passenger)  her complaints for this ride
+//  Independent of rating — works during or after a ride that had a driver.
+// ════════════════════════════════════════
+exports.submitComplaint = async (req, res) => {
+  try {
+    const { category, description, feedback } = req.body || {};
+    if (!Complaint.CATEGORIES.includes(category)) return res.status(400).json({ success: false, message: "Choose what the complaint is about" });
+    const text = String(description || "").trim();
+    if (text.length < 10) return res.status(400).json({ success: false, message: "Please describe what happened (at least 10 characters)" });
+    const ride = await Ride.findById(req.params.id);
+    if (!ride || !isPassenger(ride, req.user)) return res.status(404).json({ success: false, message: "Ride not found" });
+    if (!ride.driver) return res.status(400).json({ success: false, message: "No driver was assigned to this ride" });
+    const recent = await Complaint.countDocuments({ ride: ride._id, passenger: req.user.id, source: "passenger" });
+    if (recent >= 5) return res.status(429).json({ success: false, message: "You have already sent several complaints for this ride. The safety team will contact you." });
+
+    const complaint = await Complaint.create({
+      ride: ride._id, passenger: req.user.id, driver: ride.driver, category,
+      description: text.slice(0, 1500), feedback: String(feedback || "").trim().slice(0, 1000),
+      rideStatusAtSubmission: ride.status,
+    });
+    realtime.toAdmins("admin:complaint", { rideId: ride._id, complaintId: complaint._id, category, source: "passenger" });
+    res.status(201).json({
+      success: true, message: "Your complaint was submitted. The safety team will review it.",
+      complaint: { _id: complaint._id, category, status: complaint.status, createdAt: complaint.createdAt },
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+exports.getRideComplaints = async (req, res) => {
+  try {
+    const ride = await Ride.findById(req.params.id).select("passenger");
+    if (!ride || !isPassenger(ride, req.user)) return res.status(404).json({ success: false, message: "Ride not found" });
+    const complaints = await Complaint.find({ ride: ride._id, passenger: req.user.id })
+      .select("category description feedback status source createdAt").sort({ createdAt: -1 }).lean();
+    res.json({ success: true, complaints });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// ════════════════════════════════════════
+//  @route  GET /api/rides/:id/navigation   (driver)  ?lat=&lng= (optional, her current GPS)
+//  Road route + turn-by-turn steps from the driver to the pickup (before the
+//  trip) or to the destination (on the trip).
+// ════════════════════════════════════════
+exports.driverNavigation = async (req, res) => {
+  try {
+    const ride = await Ride.findById(req.params.id).select("driver status pickupLocation dropoffLocation");
+    if (!ride || !isDriver(ride, req.user)) return res.status(404).json({ success: false, message: "Ride not found" });
+    if (!["accepted", "arrived", "in_progress"].includes(ride.status)) {
+      return res.status(400).json({ success: false, message: `No navigation while the ride is ${ride.status}` });
+    }
+    let from = null;
+    const lat = Number(req.query.lat), lng = Number(req.query.lng);
+    if (Number.isFinite(lat) && Number.isFinite(lng) && inServiceArea({ lat, lng })) from = { lat, lng };
+    if (!from) {
+      const me = await User.findById(req.user.id).select("location locationUpdatedAt");
+      if (me?.locationUpdatedAt && Date.now() - me.locationUpdatedAt.getTime() < 5 * 60 * 1000) from = fromLngLat(me.location.coordinates);
+    }
+    const target = ride.status === "in_progress" ? "dropoff" : "pickup";
+    const dest = target === "pickup" ? ride.pickupLocation : ride.dropoffLocation;
+    if (!from) {
+      // Without the driver's GPS: pickup → destination is still useful once on the trip
+      if (target === "pickup") return res.status(409).json({ success: false, code: "NO_GPS", message: "Your GPS location is not available yet. Turn on location to get directions." });
+      from = fromLngLat(ride.pickupLocation.coordinates);
+    }
+    try {
+      const nav = await geo.navigate(from, fromLngLat(dest.coordinates));
+      res.json({ success: true, target, destination: dest, from: [from.lat, from.lng], source: "osrm", ...nav });
+    } catch (e) {
+      const km = haversine(from.lat, from.lng, dest.coordinates[1], dest.coordinates[0]);
+      res.json({
+        success: true, target, destination: dest, from: [from.lat, from.lng], source: "straight_line",
+        distanceKm: Math.round(km * 1.3 * 10) / 10, durationMin: Math.max(1, Math.round(km * 1.3 * 3)),
+        coordinates: [[from.lat, from.lng], [dest.coordinates[1], dest.coordinates[0]]], steps: [],
+        warning: "Road routing is unavailable right now — straight line shown.",
+      });
+    }
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
   }
@@ -969,14 +1234,14 @@ exports.liveRide = async (req, res) => {
 const LIVE_PAGE = `<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Mehfooz Ride — Live trip</title>
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="/map/leaflet/leaflet.css">
 <style>body{margin:0;font-family:sans-serif;color:#222}#m{height:62vh}#i{padding:14px;line-height:1.5}
 .st{font-weight:800;font-size:17px;margin-bottom:4px}.warn{color:#b71c1c;font-weight:700}.muted{color:#777;font-size:12px}</style>
 </head><body><div id="m"></div><div id="i">Loading…</div>
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="/map/leaflet/leaflet.js"></script>
 <script>
 var map=L.map('m').setView([31.52,74.35],13),layers=L.layerGroup().addTo(map),fitted=false;
-L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{attribution:'© OpenStreetMap'}).addTo(map);
+L.tileLayer('/map/tiles/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© OpenStreetMap'}).addTo(map);
 function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
 var LABEL={requested:'Looking for a driver',accepted:'Driver on the way to pickup',arrived:'Driver at pickup',otp_verified:'Starting',in_progress:'On the trip',completed:'Arrived safely ✅',cancelled:'Ride cancelled'};
 function load(){fetch(location.pathname+'?format=json',{cache:'no-store'}).then(function(r){return r.json()}).then(function(d){

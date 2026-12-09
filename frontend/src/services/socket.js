@@ -12,8 +12,13 @@ export const connectSocket = (token) => {
   socket = io(BACKEND_URL, {
     transports: ['websocket'],
     auth: { token },
-    reconnectionAttempts: 5,
+    // Keep trying for as long as the app is open: after a server restart or a
+    // network change the live ride updates must come back by themselves.
+    // (A limit of 5 attempts left the app silently offline until re-login.)
+    reconnection: true,
+    reconnectionAttempts: Infinity,
     reconnectionDelay: 1000,
+    reconnectionDelayMax: 5000,
   });
 
   socket.on('connect', () => console.log('✅ Socket connected:', socket.id));
@@ -22,6 +27,12 @@ export const connectSocket = (token) => {
 
   return socket;
 };
+
+// App came back to the foreground: reconnect at once if the connection dropped
+export const ensureSocketConnected = () => {
+  if (socket && !socket.connected) socket.connect();
+};
+export const isSocketConnected = () => !!socket?.connected;
 
 export const getSocket = () => socket;
 

@@ -76,7 +76,7 @@ const streaks = new Map();
 const check = (ride, point, accuracyM) => {
   const progress = progressOf(ride, point);
   const id = String(ride._id);
-  const s = streaks.get(id) || { off: 0, on: 0 };
+  const s = streaks.get(id) || { off: 0, on: 0, active: undefined };
 
   // Straight-line fallback is not a real road, so allow far more room.
   const threshold = progress.routeSource === "straight_line" ? cfg.straightLineThresholdMeters : cfg.deviationThresholdMeters;
@@ -87,12 +87,15 @@ const check = (ride, point, accuracyM) => {
     if (progress.offRouteM > threshold) { s.off += 1; s.on = 0; }
     else if (progress.offRouteM < threshold * 0.6) { s.on += 1; s.off = 0; }   // hysteresis
 
-    const deviating = !!ride.routeDeviationActive;
-    if (!deviating && s.off >= cfg.consecutiveReadings) event = "deviated";
-    if (deviating && s.on >= cfg.consecutiveReadings) event = "back_on_route";
+    // The in-memory state wins over the database copy: GPS readings arrive every
+    // few seconds and a reading can be processed before the previous one's
+    // database write is visible — without this one deviation could be recorded twice.
+    const deviating = s.active ?? !!ride.routeDeviationActive;
+    if (!deviating && s.off >= cfg.consecutiveReadings) { event = "deviated"; s.active = true; }
+    if (deviating && s.on >= cfg.consecutiveReadings) { event = "back_on_route"; s.active = false; }
   }
   streaks.set(id, s);
-  return { progress: { ...progress, thresholdM: threshold, gpsReliable: reliable }, event };
+  return { progress: { ...progress, thresholdM: threshold, gpsReliable: reliable }, event, deviating: s.active ?? !!ride.routeDeviationActive };
 };
 
 const forget = rideId => streaks.delete(String(rideId));

@@ -5,6 +5,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity, FlatList, ActivityIndicator, RefreshControl } from 'react-native';
 import { rideAPI } from '../../services/api';
+import ComplaintForm from '../../components/ComplaintForm';
 import { useAuth } from '../../context/AuthContext';
 import { C } from '../../utils/theme';
 
@@ -97,6 +98,8 @@ export default function RideHistoryScreen({ navigation }) {
                 <Text style={{ color: '#fff', fontWeight: '700' }}>⭐ Rate this ride</Text>
               </TouchableOpacity>
             )}
+            {/* Complaint about the driver — any ride that had a driver */}
+            {!asDriver && r.driver && <View style={{ marginTop: 8 }}><ComplaintForm rideId={r._id} compact /></View>}
           </View>
         )}
       </TouchableOpacity>

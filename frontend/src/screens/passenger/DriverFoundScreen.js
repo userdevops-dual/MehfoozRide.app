@@ -2,7 +2,7 @@
 // Passenger verifies driver identity + vehicle before entering car
 // REQ 6: "Passenger must also verify driver identity and vehicle details"
 
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   View, Text, TouchableOpacity, ScrollView,
   StyleSheet, Alert, Modal, Linking, Image,
@@ -10,14 +10,16 @@ import {
 import LinearGradient from 'react-native-linear-gradient';
 import { Badge, PrimaryBtn, GhostBtn, Card } from '../../components/UI';
 import { rideAPI, authImage } from '../../services/api';
+import { onDriverArrived, onRideStarted, onRideFinished, onRideCancelled, onFakeRideAlert, onDriverLocation } from '../../services/socket';
 import { C, GRAD } from '../../utils/theme';
+import OSMMap from '../../components/OSMMap';
 
 const dial = (number) => {
   Linking.openURL(`tel:${number}`).catch(() => Alert.alert('Call Failed', `Please dial ${number} manually.`));
 };
 
 export default function DriverFoundScreen({ navigation, route }) {
-  const { ride, driver } = route.params || {};
+  const { ride, driver, toPickup: firstEta } = route.params || {};
 
   const cancelForSafety = async () => {
     try {
@@ -29,6 +31,39 @@ export default function DriverFoundScreen({ navigation, route }) {
       Alert.alert('Could Not Cancel', `${err.response?.data?.message || 'Server error.'}\n\nDo NOT enter the vehicle. Use SOS if you feel unsafe.`);
     }
   };
+
+  // Stay in step with the ride: when the driver arrives, starts or ends the
+  // ride, move on automatically (socket events + a status check every 6 s).
+  const left = useRef(false);
+  const [toPickup, setToPickup] = useState(firstEta || null);
+  const [driverAt, setDriverAt] = useState(Array.isArray(driver?.location) ? { latitude: driver.location[1], longitude: driver.location[0] } : null);
+  const goActive = () => { if (left.current) return; left.current = true; navigation.replace('ActiveRide', { ride, driver }); };
+  useEffect(() => {
+    if (!ride?._id) return;
+    const mine = (d) => !d?.rideId || String(d.rideId) === String(ride._id);
+    const check = () => rideAPI.getById(ride._id).then(res => {
+      const st = res.ride?.status;
+      if (st === 'arrived' || st === 'in_progress' || st === 'completed') goActive();
+      else if (st === 'cancelled' && !left.current) {
+        left.current = true;
+        Alert.alert('Ride Cancelled', res.ride.cancelReason || 'This ride was cancelled.', [{ text: 'OK', onPress: () => navigation.replace('PassengerHome') }]);
+      }
+    }).catch(() => {});
+    const offs = [
+      onDriverArrived(d => { if (mine(d)) goActive(); }),
+      onRideStarted(d => { if (mine(d)) goActive(); }),
+      onRideFinished(d => { if (mine(d)) goActive(); }),
+      onRideCancelled(d => { if (mine(d)) check(); }),
+      onFakeRideAlert(d => { if (mine(d)) check(); }),
+      onDriverLocation(d => {
+        if (!mine(d)) return;
+        if (d.toPickup) setToPickup(d.toPickup);
+        if (Array.isArray(d.coordinates)) setDriverAt({ latitude: d.coordinates[1], longitude: d.coordinates[0] });
+      }),
+    ];
+    const t = setInterval(check, 6000);
+    return () => { clearInterval(t); offs.forEach(off => off && off()); };
+  }, []);
 
   const [showVerifyModal, setShowVerifyModal] = useState(false);
   const [plateConfirmed,  setPlateConfirmed]  = useState(false);
@@ -46,6 +81,9 @@ export default function DriverFoundScreen({ navigation, route }) {
   const driverPlate   = driver?.licensePlate || driver?.driverDetails?.licensePlate || '—';
   const driverColor   = driver?.vehicleColor || driver?.driverDetails?.vehicleColor || '—';
   const yourFare      = ride?.farePerPassenger || ride?.estimatedFare;
+  const pickupPt      = Array.isArray(ride?.pickupLocation?.coordinates) ? { latitude: ride.pickupLocation.coordinates[1], longitude: ride.pickupLocation.coordinates[0] } : null;
+  // Real road ETA from the server (driver's GPS → your pickup); nothing is assumed
+  const etaText       = toPickup ? `~${toPickup.etaMin} min · ${toPickup.distanceKm} km` : null;
   const pooled        = (ride?.poolPassengers || 0) > 1;
 
   // ── Passenger confirms driver identity before entering car ────────────────
@@ -174,12 +212,19 @@ export default function DriverFoundScreen({ navigation, route }) {
         </View>
       </Modal>
 
-      {/* Map */}
+      {/* Map: the driver's live position and your pickup */}
       <View style={styles.mapArea}>
-        <Text style={{ fontSize: 40 }}>🗺️</Text>
-        <Text style={{ color: C.muted, fontSize: 12, marginTop: 6 }}>Driver navigating to you</Text>
+        <OSMMap style={StyleSheet.absoluteFill} zoom={15}
+          center={pickupPt || undefined}
+          markers={[
+            ...(pickupPt ? [{ id: 'pickup', ...pickupPt, label: 'Your pickup', color: '#27AE60' }] : []),
+            ...(driverAt ? [{ id: 'driver', ...driverAt, label: driverName, emoji: '🚗' }] : []),
+          ]}
+          fitToContent={!!driverAt && !!pickupPt} fitKey={`${!!driverAt}`} />
         <View style={styles.etaBanner}>
-          <Text style={{ color: '#fff', fontSize: 13, fontWeight: '700' }}>🚗 Driver Found! ETA 4 min</Text>
+          <Text style={{ color: '#fff', fontSize: 13, fontWeight: '700' }}>
+            🚗 Driver Found!{etaText ? ` Arriving in ${etaText}` : " Waiting for the driver's location…"}
+          </Text>
         </View>
       </View>
 
@@ -253,7 +298,7 @@ export default function DriverFoundScreen({ navigation, route }) {
         {/* Stats */}
         <View style={{ flexDirection: 'row', gap: 10, marginBottom: 16 }}>
           {[
-            { ico: '⏱️', lbl: 'ETA',      v: '4 min'  },
+            { ico: '⏱️', lbl: 'Driver ETA', v: etaText || '—' },
             { ico: '📍', lbl: 'Distance', v: ride?.distanceKm ? `${ride.distanceKm} km` : '—' },
             { ico: '💰', lbl: pooled ? 'Your share' : 'Fare', v: yourFare ? `Rs.${yourFare}` : '—' },
           ].map(s => (

@@ -71,6 +71,7 @@ const buildHtml = (interactive) => `<!DOCTYPE html>
 
       var layer = L.layerGroup().addTo(map);
       var lastFitKey = null;
+      var lastFocusKey = null;
       var firstUpdate = true;
 
       window.updateMap = function (d) {
@@ -95,10 +96,20 @@ const buildHtml = (interactive) => `<!DOCTYPE html>
           var mk = m.emoji
             ? L.marker(ll, { icon: L.divIcon({ className: 'pin', html: m.emoji, iconSize: [30, 30], iconAnchor: [15, 15] }) })
             : L.circleMarker(ll, { radius: 9, color: '#ffffff', weight: 3, fillColor: m.color || '#C84B7A', fillOpacity: 1 });
-          if (m.label) mk.bindTooltip(m.label);
+          if (m.label) mk.bindTooltip(m.label, m.open ? { permanent: true, direction: 'top', offset: [0, -12] } : {});
+          if (m.id != null) mk.on('click', function (ev) { L.DomEvent.stopPropagation(ev); post({ type: 'marker', id: m.id }); });
           mk.addTo(layer);
           points.push(ll);
         });
+
+        // Focus on one place (e.g. the safe point she tapped) — once per focus key
+        if (d.focus && d.focus.key !== lastFocusKey) {
+          lastFocusKey = d.focus.key;
+          map.setView([d.focus.latitude, d.focus.longitude], d.focus.zoom || 16);
+          lastFitKey = d.fitKey; firstUpdate = false;
+          return;
+        }
+        if (d.focus) return;
 
         var shouldFit = d.fitKey == null ? true : (d.fitKey !== lastFitKey || firstUpdate);
         firstUpdate = false;
@@ -122,7 +133,7 @@ const buildHtml = (interactive) => `<!DOCTYPE html>
 
 export default function OSMMap({
   center, zoom = 14, markers = [], routes, polyline = [], polylineColor,
-  fitToContent = false, fitKey, onMapPress, onRoutePress, interactive = true, style,
+  fitToContent = false, fitKey, onMapPress, onRoutePress, onMarkerPress, focus, interactive = true, style,
 }) {
   const webRef = useRef(null);
   const [ready, setReady] = useState(false);
@@ -141,6 +152,7 @@ export default function OSMMap({
 
   const payload = JSON.stringify({
     center, zoom, markers, routes: allRoutes, fitToContent,
+    focus: focus ? { latitude: focus.latitude, longitude: focus.longitude, zoom: focus.zoom, key: String(focus.key ?? `${focus.latitude},${focus.longitude}`) } : null,
     fitKey: fitKey === undefined ? null : String(fitKey),
   });
 
@@ -154,6 +166,7 @@ export default function OSMMap({
     if (msg.type === 'ready') setReady(true);
     else if (msg.type === 'press') onMapPress?.({ latitude: msg.latitude, longitude: msg.longitude });
     else if (msg.type === 'route') onRoutePress?.(msg.id);
+    else if (msg.type === 'marker') onMarkerPress?.(msg.id);
   };
 
   return (

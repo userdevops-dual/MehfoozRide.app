@@ -17,10 +17,16 @@ const TYPE = {
   public:   { ico: '🏪', label: 'Public place', color: C.success, bg: C.successBg },
   other:    { ico: '📍', label: 'Marked place', color: C.plum,    bg: C.plumLight },
 };
+const km = (a, b) => {
+  const R = 6371, rad = (d) => (d * Math.PI) / 180;
+  const dLat = rad(b.lat - a.latitude), dLng = rad(b.lng - a.longitude);
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.latitude)) * Math.cos(rad(b.lat)) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+};
 const errMsg = (e) => e.response?.data?.message || 'Could not reach the server.';
 
 export default function SafePointsScreen({ navigation, route }) {
-  const { rideId } = route?.params || {};
+  const { rideId, safeDropOff } = route?.params || {};
   const [here,     setHere]     = useState(null);       // { latitude, longitude }
   const [filter,   setFilter]   = useState('all');
   const [places,   setPlaces]   = useState([]);
@@ -30,6 +36,8 @@ export default function SafePointsScreen({ navigation, route }) {
   const [selected, setSelected] = useState(null);       // a place not yet saved
   const [saved,    setSaved]    = useState([]);         // ride.safePoints
   const [request,  setRequest]  = useState(null);       // { point, route, acknowledged }
+  const [busy,     setBusy]     = useState(false);
+  const [focusKey, setFocusKey] = useState(0);
 
   // Current position (real GPS only — nothing is assumed)
   useEffect(() => {
@@ -40,13 +48,16 @@ export default function SafePointsScreen({ navigation, route }) {
     );
     if (rideId) rideAPI.getById(rideId).then(r => {
       setSaved(r.ride?.safePoints || []);
+      const req = r.ride?.safePointRequest;
+      const pt = req?.pointId && (r.ride.safePoints || []).find(p => String(p._id) === String(req.pointId));
+      if (pt) setRequest({ point: pt, route: null, acknowledged: !!req.acknowledgedAt });
       if (!here && r.ride?.pickupLocation?.coordinates) {
         const [lng, lat] = r.ride.pickupLocation.coordinates;
         setHere(h => h || { latitude: lat, longitude: lng });
       }
     }).catch(() => {});
     const off = onEvent('ride:safe-point-acknowledged', d => {
-      if (String(d?.rideId) === String(rideId)) setRequest(r => r && { ...r, acknowledged: true });
+      if (String(d?.rideId) === String(rideId)) setRequest(r => r && { ...r, acknowledged: true, newFare: d.estimatedFare, destinationChanged: d.destinationChanged });
     });
     return () => off && off();
   }, []);
@@ -74,6 +85,18 @@ export default function SafePointsScreen({ navigation, route }) {
     setLoading(false);
   };
 
+  // Tap a place in the list or its pin → it is marked and centred on the map
+  const select = (p) => {
+    setSelected({ ...p, source: p.source || 'osm' });
+    setFocusKey(k => k + 1);
+  };
+  const onMarkerPress = (id) => {
+    const p = places.find(x => String(x.id) === String(id));
+    if (p) { select(p); return; }
+    const sp = saved.find(x => `saved-${x._id}` === id);
+    if (sp) select({ id: `saved-${sp._id}`, savedId: sp._id, name: sp.name, address: sp.address, type: sp.type, lat: sp.coordinates[1], lng: sp.coordinates[0] });
+  };
+
   const pinOnMap = async ({ latitude, longitude }) => {
     setSelected({ name: 'Pinned location', address: 'Finding address…', lat: latitude, lng: longitude, type: 'other', source: 'map' });
     try {
@@ -98,15 +121,37 @@ export default function SafePointsScreen({ navigation, route }) {
     catch (e) { Alert.alert('Not removed', errMsg(e)); }
   };
 
-  const takeMeThere = (pt) => Alert.alert('Go to this safe point?', `Your driver will be asked to take you to:\n\n${pt.name}`, [
+
+  // "Request Safe Drop-Off" for the selected place: marked on the ride, then sent to the driver
+  const requestDropOff = (p) => Alert.alert('Request safe drop-off?', `Your driver will be asked to drop you at:\n\n${p.name}${p.address ? `\n${p.address}` : ''}\n\nThe destination changes only after your driver confirms. The fare is recalculated.`, [
     { text: 'Cancel', style: 'cancel' },
-    { text: 'Yes, go there', onPress: async () => {
+    { text: 'Request Drop-Off', onPress: async () => {
+      setBusy(true);
       try {
-        const res = await rideAPI.requestSafePoint(rideId, pt._id);
+        let pointId = p.savedId;
+        if (!pointId) {
+          const match = saved.find(x => Math.abs(x.coordinates[1] - p.lat) < 1e-5 && Math.abs(x.coordinates[0] - p.lng) < 1e-5);
+          if (match) pointId = match._id;
+          else {
+            const res = await rideAPI.addSafePoint(rideId, {
+              name: p.name, type: ['police', 'hospital', 'public'].includes(p.type) ? p.type : 'other',
+              address: p.address, coordinates: [p.lng, p.lat], source: p.source || 'osm',
+            });
+            setSaved(res.safePoints);
+            pointId = res.safePoints.find(x => Math.abs(x.coordinates[1] - p.lat) < 1e-5 && Math.abs(x.coordinates[0] - p.lng) < 1e-5)?._id;
+          }
+        }
+        const res = await rideAPI.requestSafePoint(rideId, pointId);
         setRequest({ point: res.point, route: res.route, acknowledged: false });
+        setSelected(null);
       } catch (e) { Alert.alert('Request failed', errMsg(e)); }
+      setBusy(false);
     } },
   ]);
+  const cancelRequest = async () => {
+    try { await rideAPI.cancelSafePointRequest(rideId); setRequest(null); }
+    catch (e) { Alert.alert('Could not cancel', errMsg(e)); }
+  };
 
   const openInMaps = (lat, lng) => Linking.openURL(`https://www.google.com/maps/dir/?api=1&destination=${lat},${lng}`);
 
@@ -115,7 +160,8 @@ export default function SafePointsScreen({ navigation, route }) {
     ...(here ? [{ id: 'me', ...here, label: 'You', color: '#2D7FF9' }] : []),
     ...places.slice(0, 25).map(p => ({ id: p.id, latitude: p.lat, longitude: p.lng, label: p.name, emoji: TYPE[p.type]?.ico || '📍' })),
     ...saved.map(s => ({ id: `saved-${s._id}`, latitude: s.coordinates[1], longitude: s.coordinates[0], label: `⭐ ${s.name}`, emoji: '⭐' })),
-    ...(selected ? [{ id: 'pin', latitude: selected.lat, longitude: selected.lng, label: selected.name, emoji: '📌' }] : []),
+    ...(selected ? [{ id: 'pin', latitude: selected.lat, longitude: selected.lng, label: selected.name, emoji: '📌', open: true }] : []),
+    ...(request ? [{ id: 'req', latitude: request.point.coordinates[1], longitude: request.point.coordinates[0], label: `🛡️ ${request.point.name}`, emoji: '🛡️', open: true }] : []),
   ];
   const routes = request?.route?.coordinates ? [{ id: 'to-safe', coordinates: request.route.coordinates, color: C.success, weight: 5 }] : [];
   const savedKey = (p) => saved.some(s => Math.abs(s.coordinates[1] - p.lat) < 1e-5 && Math.abs(s.coordinates[0] - p.lng) < 1e-5);
@@ -130,8 +176,17 @@ export default function SafePointsScreen({ navigation, route }) {
         </View>
       </View>
 
+      {safeDropOff && !request && (
+        <View style={s.intro}>
+          <Text style={s.introTitle}>Do you feel uncomfortable or unsafe?</Text>
+          <Text style={s.introTxt}>You can request to be dropped off at a nearby safe location. Pick one below or on the map. SOS stays available at all times.</Text>
+        </View>
+      )}
+
       <OSMMap style={s.map} center={here || undefined} zoom={15} markers={markers} routes={routes}
-        fitToContent={!!request} fitKey={request ? `req-${request.point?._id}` : undefined}
+        fitToContent fitKey={request ? `req-${request.point?._id}` : `list-${filter}-${places.length}-${!!here}`}
+        focus={selected ? { latitude: selected.lat, longitude: selected.lng, zoom: 16, key: `${focusKey}` } : null}
+        onMarkerPress={onMarkerPress}
         onMapPress={rideId ? pinOnMap : undefined} />
 
       {/* Request status — navigation info */}
@@ -144,6 +199,12 @@ export default function SafePointsScreen({ navigation, route }) {
           <Text style={[s.requestSub, { color: request.acknowledged ? C.success : '#B07030', fontWeight: '700' }]}>
             {request.acknowledged ? '✅ Your driver acknowledged the request' : '⏳ Waiting for your driver to acknowledge…'}
           </Text>
+          {request.acknowledged && request.destinationChanged && (
+            <Text style={s.requestSub}>Destination updated{request.newFare != null ? ` · new estimated fare Rs ${request.newFare}` : ''}. Final fare is from the actual trip.</Text>
+          )}
+          {!request.acknowledged && (
+            <TouchableOpacity onPress={cancelRequest} style={[s.btn, { backgroundColor: C.border, marginTop: 8 }]}><Text style={[s.btnText, { color: C.text }]}>Cancel Request</Text></TouchableOpacity>
+          )}
           <Text style={s.requestHint}>If the driver does not respond, use SOS.</Text>
         </View>
       )}
@@ -151,12 +212,29 @@ export default function SafePointsScreen({ navigation, route }) {
       {/* Pinned point not saved yet */}
       {selected && (
         <View style={s.request}>
-          <Text style={s.requestTitle}>📌 {selected.name}</Text>
-          <Text style={s.requestSub} numberOfLines={2}>{selected.address}</Text>
-          <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
-            <TouchableOpacity onPress={() => save(selected)} style={[s.btn, { backgroundColor: C.rose }]}><Text style={s.btnText}>⭐ Mark as safe point</Text></TouchableOpacity>
-            <TouchableOpacity onPress={() => setSelected(null)} style={[s.btn, { backgroundColor: C.border }]}><Text style={[s.btnText, { color: C.text }]}>Cancel</Text></TouchableOpacity>
-          </View>
+          <Text style={s.requestTitle}>{(TYPE[selected.type] || TYPE.other).ico} {selected.name}</Text>
+          <Text style={s.requestSub} numberOfLines={2}>{selected.address || (TYPE[selected.type] || TYPE.other).label}</Text>
+          {(selected.distanceKm != null || here) && (
+            <Text style={[s.requestSub, { fontWeight: '700' }]}>
+              📏 {selected.distanceKm != null ? selected.distanceKm : here ? (Math.round(km(here, selected) * 10) / 10) : '—'} km from you
+            </Text>
+          )}
+          {rideId ? (
+            <View style={{ flexDirection: 'row', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
+              {!request && (
+                <TouchableOpacity disabled={busy} onPress={() => requestDropOff(selected)} style={[s.btn, { backgroundColor: C.success }]}><Text style={s.btnText}>🛡️ Request Drop-Off</Text></TouchableOpacity>
+              )}
+              {!selected.savedId && !savedKey(selected) && (
+                <TouchableOpacity onPress={() => save(selected)} style={[s.btn, { backgroundColor: C.rose }]}><Text style={s.btnText}>⭐ Mark</Text></TouchableOpacity>
+              )}
+              <TouchableOpacity onPress={() => setSelected(null)} style={[s.btn, { backgroundColor: C.border }]}><Text style={[s.btnText, { color: C.text }]}>Close</Text></TouchableOpacity>
+            </View>
+          ) : (
+            <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
+              <TouchableOpacity onPress={() => openInMaps(selected.lat, selected.lng)} style={[s.btn, { backgroundColor: C.info }]}><Text style={s.btnText}>Directions</Text></TouchableOpacity>
+              <TouchableOpacity onPress={() => setSelected(null)} style={[s.btn, { backgroundColor: C.border }]}><Text style={[s.btnText, { color: C.text }]}>Close</Text></TouchableOpacity>
+            </View>
+          )}
         </View>
       )}
 
@@ -173,7 +251,7 @@ export default function SafePointsScreen({ navigation, route }) {
                   <Text style={s.name}>{pt.name}</Text>
                   {!!pt.address && <Text style={s.addr} numberOfLines={1}>{pt.address}</Text>}
                 </View>
-                <TouchableOpacity onPress={() => takeMeThere(pt)} style={[s.btn, { backgroundColor: C.success }]}><Text style={s.btnText}>Go here</Text></TouchableOpacity>
+                <TouchableOpacity onPress={() => requestDropOff({ savedId: pt._id, name: pt.name, address: pt.address, type: pt.type, lat: pt.coordinates[1], lng: pt.coordinates[0] })} style={[s.btn, { backgroundColor: C.success }]}><Text style={s.btnText}>Go here</Text></TouchableOpacity>
                 <TouchableOpacity onPress={() => remove(pt)}><Text style={{ color: C.muted, fontSize: 18, paddingHorizontal: 4 }}>✕</Text></TouchableOpacity>
               </View>
             ))}
@@ -201,7 +279,8 @@ export default function SafePointsScreen({ navigation, route }) {
         {places.map(p => {
           const t = TYPE[p.type] || TYPE.other;
           return (
-            <View key={p.id} style={s.card}>
+            <TouchableOpacity key={p.id} activeOpacity={0.8} onPress={() => select(p)}
+              style={[s.card, selected?.id === p.id && { borderColor: C.rose, borderWidth: 2 }]}>
               <View style={[s.icon, { backgroundColor: t.bg }]}><Text style={{ fontSize: 22 }}>{t.ico}</Text></View>
               <View style={{ flex: 1 }}>
                 <Text style={s.name}>{p.name}</Text>
@@ -215,7 +294,7 @@ export default function SafePointsScreen({ navigation, route }) {
                     ? <Text style={{ color: C.rose, fontWeight: '700', fontSize: 12 }}>⭐ Saved</Text>
                     : <TouchableOpacity onPress={() => save(p)} style={[s.btn, { backgroundColor: t.bg }]}><Text style={[s.btnText, { color: t.color }]}>⭐ Mark</Text></TouchableOpacity>)
                 : <TouchableOpacity onPress={() => openInMaps(p.lat, p.lng)} style={[s.btn, { backgroundColor: t.bg }]}><Text style={[s.btnText, { color: t.color }]}>Directions</Text></TouchableOpacity>}
-            </View>
+            </TouchableOpacity>
           );
         })}
         <Text style={s.credit}>Place data © OpenStreetMap contributors</Text>
@@ -228,7 +307,10 @@ const s = StyleSheet.create({
   hdr:        { backgroundColor: C.white, flexDirection: 'row', alignItems: 'center', gap: 12, padding: 16, paddingTop: 44, borderBottomWidth: 1, borderBottomColor: C.border },
   back:       { backgroundColor: C.rosePale, borderRadius: 12, width: 38, height: 38, alignItems: 'center', justifyContent: 'center' },
   hdrTitle:   { fontSize: 16, fontWeight: '800', color: C.text },
-  map:        { height: 230 },
+  map:        { height: 260 },
+  intro:      { backgroundColor: '#FFF8E1', padding: 12, borderBottomWidth: 1, borderBottomColor: '#F5D88A' },
+  introTitle: { fontSize: 13, fontWeight: '800', color: '#8A5A00' },
+  introTxt:   { fontSize: 11, color: '#8A5A00', marginTop: 2 },
   request:    { backgroundColor: '#fff', margin: 10, marginBottom: 0, borderRadius: 14, padding: 12, borderWidth: 1.5, borderColor: C.success },
   requestTitle:{ fontSize: 13, fontWeight: '800', color: C.text },
   requestSub: { fontSize: 11, color: C.muted, marginTop: 3 },
